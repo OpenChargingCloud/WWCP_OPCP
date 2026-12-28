@@ -56,7 +56,7 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
 
 
         [SetUp]
-        public async Task PublishVehicle()
+        public async Task PublishTheVehicle()
         {
 
             var provisioning = pki.IssueProvisioningCertificate(pcid);
@@ -141,10 +141,16 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
 
             Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
 
-            // The same vehicle by name, with the key of the other generation.
-            var otherPKI   = new PnCTestPKI(isISO15118_20 ? SignatureAlgorithm.secp256r1 : SignatureAlgorithm.secp521r1);
-            var other      = new TestVehicle(otherPKI.IssueProvisioningCertificate(pcid));
+            // The same vehicle by name, with the key of the other generation, and genuine as well.
+            var otherPKI   = new PnCTestPKI(isISO15118_20 ? SignatureAlgorithm.secp256r1 : SignatureAlgorithm.secp521r1, "Other");
+            var otherKey   = otherPKI.IssueProvisioningCertificate(pcid);
+            var other      = new TestVehicle(otherKey);
             var root       = pki.V2GRoot.Certificate;
+
+            await rcpAPI.Store.Add(new RootCertificate(RootCertificateType.OEM, otherPKI.OEMRoot.Certificate));
+            await pcpAPI.Store.Add(new ProvisioningCertificate(otherKey.Certificate,
+                                                               otherPKI.OEMSubCA1.Certificate,
+                                                               otherPKI.OEMSubCA2.Certificate));
 
             var installed  = await ChargePointOperator().GetSignedContractData(
                                        isISO15118_20
@@ -153,6 +159,33 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
                                    );
 
             Assert.That(installed.Data?.Installed,  Is.False, installed.Error?.ToString());
+
+        }
+
+        #endregion
+
+        #region A_vehicle_of_a_manufacturer_nobody_admitted_is_refused()
+
+        /// <summary>
+        /// Its request is flawless and its signature is genuine. Only its certificate is home-made.
+        /// </summary>
+        [Test]
+        public async Task A_vehicle_of_a_manufacturer_nobody_admitted_is_refused()
+        {
+
+            var impostor   = new TestVehicle(new PnCTestPKI(pki.Algorithm, "Impostor").IssueProvisioningCertificate(pcid));
+            var root       = pki.V2GRoot.Certificate;
+
+            var refused    = await ChargePointOperator().GetSignedContractData(
+                                       isISO15118_20
+                                           ? impostor.Request_20(root)
+                                           : impostor.Request_2 (root)
+                                   );
+
+            Assert.Multiple(() => {
+                Assert.That(refused.HTTPStatusCode,     Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(refused.Error?.ToString(),  Does.Contain("not acceptable"));
+            });
 
         }
 

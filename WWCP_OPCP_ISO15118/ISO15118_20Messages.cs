@@ -98,6 +98,8 @@ namespace cloud.charging.open.protocols.opcp.ISO15118
 
             return new CertificateInstallationRequest(
                        PCID.TryParse(vehicle.CommonName) ?? throw new FormatException($"The provisioning certificate is one of '{vehicle.CommonName}', which is not a PCID!"),
+                       vehicle,
+                       [.. chain.SubCertificates?.Certificate.Select(PnCCertificate.FromDER) ?? []],
                        [.. request.ListOfRootCertificateIDs.RootCertificateID.Select(root => new V2GRootCertificateId(root.X509IssuerName, root.X509SerialNumber.ToString()))],
                        [.. (request.PrioritizedEMAIDs?.EMAID ?? []).Select(EMA_Id.TryParse).OfType<EMA_Id>()],
                        request.MaximumContractCertificateChains,

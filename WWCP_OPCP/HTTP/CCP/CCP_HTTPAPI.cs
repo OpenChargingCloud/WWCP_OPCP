@@ -81,14 +81,31 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         public static readonly HTTPPath DefaultRootPath = HTTPPath.Parse("/v1/ccp/");
 
+        /// <summary>
+        /// How long the pool waits for word on the certificates of a vehicle. The vehicle itself gives
+        /// up after five seconds (ISO 15118-2, table 108), and that includes the way here and back.
+        /// </summary>
+        public static readonly TimeSpan MaximumRevocationCheckTime = TimeSpan.FromSeconds(2);
+
         #endregion
 
         #region Properties
 
         /// <summary>
-        /// Where the V2G roots are, against which whoever signed a contract is validated.
+        /// Where the roots are: those of the V2G PKIs, against which whoever signed a contract is
+        /// validated, and those of the manufacturers, against which every vehicle that asks for one is.
         /// </summary>
         public IRootCertificateStore  RootCertificates    { get; }
+
+        /// <summary>
+        /// Where the provisioning certificates of the vehicles are, and with them the authorities
+        /// between a vehicle and the root of its manufacturer.
+        /// </summary>
+        /// <remarks>
+        /// A vehicle that speaks ISO 15118-2 sends its own certificate and nothing above it. Without
+        /// this, the pool cannot validate such a vehicle, and refuses it. <see cref="AttachTo"/> sets it.
+        /// </remarks>
+        public IProvisioningCertificateStore?  Vehicles    { get; private set; }
 
         /// <summary>
         /// Where this pool keeps its contracts.
@@ -111,9 +128,13 @@ namespace cloud.charging.open.protocols.opcp
         public ContractRevocationDelegate?  RevokeContractCertificate    { get; }
 
         /// <summary>
-        /// How <see cref="CleanUp"/> finds out that a contract certificate has been revoked.
-        /// Without it, only expired contracts are cleaned away.
+        /// How the pool finds out that a certificate has been revoked: that of a contract in
+        /// <see cref="CleanUp"/>, and those of a vehicle that asks for one.
         /// </summary>
+        /// <remarks>
+        /// Without it, only expired contracts are cleaned away, and a vehicle whose certificate has
+        /// been revoked gets its contract for as long as both are in the pools.
+        /// </remarks>
         public RevocationCheckDelegate?     RevocationCheck              { get; }
 
         #endregion
@@ -164,23 +185,25 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         /// <param name="HTTPServer">The HTTP server to attach to.</param>
         /// <param name="RootCertificates">
-        /// Where the V2G roots are. Not optional: a pool that did not know whom to trust would
+        /// Where the roots of the V2G PKIs and of the manufacturers are. Not optional: a pool that did not know whom to trust would
         /// take a contract from anyone who can sign one, which is anyone.
         /// </param>
         /// <param name="Codec">An optional ISO 15118 codec, otherwise the test one.</param>
         /// <param name="Store">An optional store, otherwise an in-memory one.</param>
         /// <param name="AccessTokenValidator">An optional validator of access tokens.</param>
         /// <param name="RevokeContractCertificate">How the certificate of a deleted contract is revoked.</param>
-        /// <param name="RevocationCheck">How to find out that a contract certificate has been revoked.</param>
+        /// <param name="RevocationCheck">How to find out that the certificate of a contract or a vehicle has been revoked.</param>
+        /// <param name="Vehicles">Where the provisioning certificates of the vehicles are, when the pool is not attached to one that has them.</param>
         /// <param name="RootPath">An optional path prefix.</param>
-        public CCP_HTTPAPI(HTTPServer                   HTTPServer,
-                           IRootCertificateStore        RootCertificates,
-                           IContractDataCodec?          Codec                       = null,
-                           IContractDataStore?          Store                       = null,
-                           IAccessTokenValidator?       AccessTokenValidator        = null,
-                           ContractRevocationDelegate?  RevokeContractCertificate   = null,
-                           RevocationCheckDelegate?     RevocationCheck             = null,
-                           HTTPPath?                    RootPath                    = null)
+        public CCP_HTTPAPI(HTTPServer                      HTTPServer,
+                           IRootCertificateStore           RootCertificates,
+                           IContractDataCodec?             Codec                       = null,
+                           IContractDataStore?             Store                       = null,
+                           IAccessTokenValidator?          AccessTokenValidator        = null,
+                           ContractRevocationDelegate?     RevokeContractCertificate   = null,
+                           RevocationCheckDelegate?        RevocationCheck             = null,
+                           IProvisioningCertificateStore?  Vehicles                    = null,
+                           HTTPPath?                       RootPath                    = null)
 
             : base(HTTPServer,
                    AccessTokenValidator,
@@ -194,6 +217,7 @@ namespace cloud.charging.open.protocols.opcp
             this.Codec                      = Codec            ?? new TestContractDataCodec();
             this.RevokeContractCertificate  = RevokeContractCertificate;
             this.RevocationCheck            = RevocationCheck;
+            this.Vehicles                   = Vehicles;
 
             RegisterURLTemplates();
 
@@ -360,7 +384,9 @@ namespace cloud.charging.open.protocols.opcp
         #region AttachTo(ProvisioningCertificatePool)
 
         /// <summary>
-        /// Listen to a Provisioning Certificate Pool, and follow what happens to its vehicles.
+        /// Listen to a Provisioning Certificate Pool, and follow what happens to its vehicles. Unless
+        /// the pool was given vehicles already, it validates those that ask for a contract with the
+        /// help of this one.
         /// </summary>
         /// <param name="ProvisioningCertificatePool">The provisioning certificate pool to follow.</param>
         /// <remarks>
@@ -370,6 +396,8 @@ namespace cloud.charging.open.protocols.opcp
         /// </remarks>
         public void AttachTo(PCP_HTTPAPI ProvisioningCertificatePool)
         {
+
+            Vehicles ??= ProvisioningCertificatePool.Store;
 
             ProvisioningCertificatePool.OnProvisioningCertificateDeleted += (pcid, certificate)
                 => DropContractsOf(pcid);
@@ -465,6 +493,15 @@ namespace cloud.charging.open.protocols.opcp
 
                     #endregion
 
+                    #region Is it a vehicle of a manufacturer we know?
+
+                    var (isKnown, refusal) = await ValidateVehicle(decoded, request.CancellationToken);
+
+                    if (refusal is not null)
+                        return Refuse(request, HTTPStatusCode.BadRequest, refusal);
+
+                    #endregion
+
                     #region Pick a contract
 
                     var now       = DateTimeOffset.UtcNow;
@@ -472,7 +509,7 @@ namespace cloud.charging.open.protocols.opcp
 
                     // A contract that is over, signed under a V2G root this vehicle has never heard
                     // of, or written in another generation of ISO 15118 is one it would refuse.
-                    var contracts = (await Store.GetByVehicle(decoded.PCID)).
+                    var contracts = (isKnown ? await Store.GetByVehicle(decoded.PCID) : []).
                                         Where(contract => decoded.CanRead(contract.XSDMsgDefNamespace)).
                                         Where(contract => !HasExpired(contract, now)).
                                         Where(contract => trusted is null ||
@@ -881,6 +918,113 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
+
+        #region (private) ValidateVehicle(InstallationRequest, CancellationToken)
+
+        /// <summary>
+        /// Whether a vehicle is what it says it is: its certificate has to lead to a root of a
+        /// manufacturer that was admitted here ([V2G2-894]). That it has the key of that certificate
+        /// was verified when its request was read.
+        /// </summary>
+        /// <returns>
+        /// Whether there is any use in looking for contracts, and why the request has to be refused, if
+        /// it has to be.
+        /// </returns>
+        /// <remarks>
+        /// <para>
+        /// A vehicle that sends no authorities along and that nobody has published cannot be validated.
+        /// It is not refused for that: the specification has an answer for a vehicle that is not
+        /// found, which it is able to read.
+        /// </para>
+        /// <para>
+        /// A certificate that is known to be revoked is refused. When nobody can tell, it depends on
+        /// whether the vehicle was published with this very certificate. If it was, the provisioning
+        /// certificate pool did find out, and a responder that is down for an hour must not keep every
+        /// car of a manufacturer from getting its contract. If it was not, nobody has ever asked, and
+        /// not knowing is not the same as good.
+        /// </para>
+        /// <para>
+        /// ISO 15118 also wants the domain component "OEM" in the certificate. The one in the example of
+        /// the specification has none, so its absence is not held against anybody. What a certificate
+        /// is for follows from its root here: only those of manufacturers are looked at.
+        /// </para>
+        /// </remarks>
+        private async Task<(Boolean IsKnown, String? Refusal)> ValidateVehicle(CertificateInstallationRequest  InstallationRequest,
+                                                                               CancellationToken               CancellationToken)
+        {
+
+            var published  = Vehicles is not null
+                                 ? await Vehicles.Get(InstallationRequest.PCID)
+                                 : null;
+
+            var subCAs     = InstallationRequest.ProvisioningSubCAs.
+                                 Concat(published?.SubCAs ?? []).
+                                 ToArray();
+
+            var result     = PnCChainValidator.ValidateProvisioningCertificate(
+                                 InstallationRequest.ProvisioningCertificate,
+                                 subCAs,
+                                 (await RootCertificates.GetAll(RootCertificateType.OEM)).Select(rootCertificate => rootCertificate.Certificate),
+                                 InstallationRequest.PCID
+                             );
+
+            if (!result.IsValid && subCAs.Length == 0 && Vehicles is not null)
+                return (false, null);
+
+            if (!result.IsValid)
+                return (false, $"The provisioning certificate of the vehicle is not acceptable: {result.Reason}");
+
+            if (RevocationCheck is not null)
+            {
+
+                // All at once: a car is waiting for this.
+                var statuses     = await Task.WhenAll(
+                                             result.Path.Zip(
+                                                 result.Path.Skip(1),
+                                                 (certificate, issuer) => AskForRevocation(certificate, issuer, CancellationToken)
+                                             )
+                                         );
+
+                var wasPublished = published?.VehicleCertificate.SHA256Fingerprint == InstallationRequest.ProvisioningCertificate.SHA256Fingerprint;
+
+                for (var i = 0; i < statuses.Length; i++)
+                {
+
+                    if (statuses[i].IsRevoked)
+                        return (false, $"The provisioning certificate of the vehicle is not acceptable: '{result.Path[i].CommonName}' has been revoked!");
+
+                    if (!statuses[i].IsGood && !wasPublished)
+                        return (false, $"The provisioning certificate of the vehicle is not acceptable: The revocation status of '{result.Path[i].CommonName}' could not be established: {statuses[i].Reason}");
+
+                }
+
+            }
+
+            return (true, null);
+
+        }
+
+        /// <summary>
+        /// Ask whether a certificate has been revoked, but not for longer than a vehicle can wait.
+        /// </summary>
+        private async Task<OCSPResult> AskForRevocation(PnCCertificate     Certificate,
+                                                        PnCCertificate     Issuer,
+                                                        CancellationToken  CancellationToken)
+        {
+
+            try
+            {
+                return await RevocationCheck!(Certificate, Issuer, CancellationToken).
+                                 WaitAsync(MaximumRevocationCheckTime, CancellationToken);
+            }
+            catch (Exception e) when (!CancellationToken.IsCancellationRequested)
+            {
+                return OCSPResult.Unknown(e.Message);
+            }
+
+        }
+
+        #endregion
 
         #region (private) RootsKnownTo(InstallationRequest)
 

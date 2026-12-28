@@ -42,7 +42,7 @@ namespace cloud.charging.open.protocols.opcp
     /// <b>This is not the ISO 15118 wire format and does not pretend to be.</b> Where ISO 15118
     /// has EXI-encoded messages signed with XMLDSig, this has JSON signed with ECDSA. Every
     /// structural property the pools rely on is preserved - a request names a vehicle and the
-    /// roots it trusts, a response carries contract data, signed data is signed by a certificate
+    /// roots it trusts and is signed by it, a response carries contract data, signed data is signed by a certificate
     /// and the signature is checked - and no byte of it would mean anything to a real car.
     /// </para>
     /// <para>
@@ -64,35 +64,54 @@ namespace cloud.charging.open.protocols.opcp
         #endregion
 
 
-        #region EncodeInstallationRequest(PCID, RootCertificateIds = null, PrioritizedEMAIds = null, ...)
+        #region EncodeInstallationRequest(Vehicle, RootCertificateIds = null, PrioritizedEMAIds = null, ...)
 
         /// <summary>
         /// Build what a vehicle would send when it plugs in.
         /// </summary>
-        /// <param name="PCID">The vehicle.</param>
+        /// <param name="Vehicle">The vehicle's provisioning certificate and its key.</param>
         /// <param name="RootCertificateIds">The V2G roots it trusts.</param>
         /// <param name="PrioritizedEMAIds">The contracts it would prefer.</param>
         /// <param name="MaximumContractCertificateChains">How many contracts it can take.</param>
         /// <param name="SessionId">The ISO 15118 session it asks in.</param>
-        public static Byte[] EncodeInstallationRequest(PCID                                PCID,
+        /// <param name="IncludeSubCAs">Whether it sends the authorities above its certificate, as in ISO 15118-20.</param>
+        public static Byte[] EncodeInstallationRequest(IssuedCertificate                   Vehicle,
                                                        IEnumerable<V2GRootCertificateId>?  RootCertificateIds                 = null,
                                                        IEnumerable<EMA_Id>?                PrioritizedEMAIds                  = null,
                                                        Byte                                MaximumContractCertificateChains   = 1,
-                                                       Byte[]?                             SessionId                          = null)
+                                                       Byte[]?                             SessionId                          = null,
+                                                       Boolean                             IncludeSubCAs                      = false)
+        {
 
-            => Encoding.UTF8.GetBytes(
-                   JSONObject.Create(
-                       SessionIdProperty(SessionId),
-                       new JProperty("_format",                           FormatMarker),
-                       new JProperty("pcid",                              PCID.ToString()),
-                       new JProperty("rootCertificateIds",                new JArray((RootCertificateIds ?? []).Select(root => new JObject(
-                                                                                                                        new JProperty("issuerName",    root.IssuerName),
-                                                                                                                        new JProperty("serialNumber",  root.SerialNumber)
-                                                                                                                    )))),
-                       new JProperty("prioritizedEMAIds",                 new JArray((PrioritizedEMAIds ?? []).Select(emaId => emaId.ToString()))),
-                       new JProperty("maximumContractCertificateChains",  MaximumContractCertificateChains)
-                   ).ToString(Formatting.None)
-               );
+            var payload  = Encoding.UTF8.GetBytes(
+                               JSONObject.Create(
+                                   SessionIdProperty(SessionId),
+                                   new JProperty("_format",                           FormatMarker),
+                                   new JProperty("provisioningCertificate",           Vehicle.Certificate.Base64),
+                                   new JProperty("provisioningSubCAs",                new JArray(IncludeSubCAs
+                                                                                                     ? Vehicle.SubCAs.Select(subCA => subCA.Base64)
+                                                                                                     : [])),
+                                   new JProperty("rootCertificateIds",                new JArray((RootCertificateIds ?? []).Select(root => new JObject(
+                                                                                                                                    new JProperty("issuerName",    root.IssuerName),
+                                                                                                                                    new JProperty("serialNumber",  root.SerialNumber)
+                                                                                                                                )))),
+                                   new JProperty("prioritizedEMAIds",                 new JArray((PrioritizedEMAIds ?? []).Select(emaId => emaId.ToString()))),
+                                   new JProperty("maximumContractCertificateChains",  MaximumContractCertificateChains)
+                               ).ToString(Formatting.None)
+                           );
+
+            var signer   = SignerUtilities.GetSigner(OCSPResponder.SignatureAlgorithmNameOf(Vehicle.PrivateKey));
+            signer.Init(true, Vehicle.PrivateKey);
+            signer.BlockUpdate(payload, 0, payload.Length);
+
+            return Encoding.UTF8.GetBytes(
+                       new JObject(
+                           new JProperty("payload",    Convert.ToBase64String(payload)),
+                           new JProperty("signature",  Convert.ToBase64String(signer.GenerateSignature()))
+                       ).ToString(Formatting.None)
+                   );
+
+        }
 
         #endregion
 
@@ -115,9 +134,13 @@ namespace cloud.charging.open.protocols.opcp
             try
             {
 
-                var json  = JObject.Parse(Encoding.UTF8.GetString(Request));
+                var envelope     = JObject.Parse(Encoding.UTF8.GetString(Request));
+                var payload      = Convert.FromBase64String(envelope.Value<String>("payload")   ?? "");
+                var signature    = Convert.FromBase64String(envelope.Value<String>("signature") ?? "");
+                var json         = JObject.Parse(Encoding.UTF8.GetString(payload));
 
-                var pcid  = PCID.TryParse(json.Value<String>("pcid") ?? "");
+                var certificate  = PnCCertificate.FromDER(Convert.FromBase64String(json.Value<String>("provisioningCertificate") ?? ""));
+                var pcid         = PCID.TryParse(certificate.CommonName);
 
                 if (!pcid.HasValue)
                 {
@@ -126,8 +149,23 @@ namespace cloud.charging.open.protocols.opcp
                     return false;
                 }
 
+                var publicKey    = certificate.BouncyCastleCertificate.GetPublicKey();
+                var verifier     = SignerUtilities.GetSigner(OCSPResponder.SignatureAlgorithmNameOf(publicKey));
+                verifier.Init(false, publicKey);
+                verifier.BlockUpdate(payload, 0, payload.Length);
+
+                if (!verifier.VerifySignature(signature))
+                {
+                    ErrorResponse = "The signature of the certificate installation request is invalid!";
+                    return false;
+                }
+
                 Decoded = new CertificateInstallationRequest(
                               pcid.Value,
+                              certificate,
+                              (json["provisioningSubCAs"] as JArray)?.
+                                  Select(token => PnCCertificate.FromDER(Convert.FromBase64String(token.Value<String>() ?? ""))).
+                                  ToArray() ?? [],
                               (json["rootCertificateIds"] as JArray)?.
                                   OfType<JObject>().
                                   Select(root => new V2GRootCertificateId(root.Value<String>("issuerName")   ?? "",

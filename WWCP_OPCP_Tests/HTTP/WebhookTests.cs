@@ -591,12 +591,14 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
             var vehicle = pki.IssueProvisioningCertificate(pcid);
 
+            await PublishVehicle(vehicle);
+
             await new CCP_HTTPClient(baseURL, TokenFor(OPCPRole.CPS)).AddSignedContractData(
                       NewContract(emaId, vehicle)
                   );
 
             await new CCP_HTTPClient(baseURL, TokenFor(OPCPRole.CPO)).GetSignedContractData(
-                      TestContractDataCodec.EncodeInstallationRequest(pcid)
+                      TestContractDataCodec.EncodeInstallationRequest(vehicle)
                   );
 
             await webhookAPI.Delivery.WhenIdle(TimeSpan.FromSeconds(10));

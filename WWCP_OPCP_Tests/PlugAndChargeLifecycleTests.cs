@@ -150,6 +150,8 @@ namespace cloud.charging.open.protocols.opcp.Tests
             Assert.That(vehicleChain[0].CommonName,  Is.EqualTo(pcid.ToString()),
                         "The car's certificate says which car it is.");
 
+            var vehicle        = new IssuedCertificate(vehicleChain[0], vehicleKeyPair);
+
             #endregion
 
             #region ④ ...and publishes it, which is where the ecosystem first hears of the car
@@ -231,7 +233,7 @@ namespace cloud.charging.open.protocols.opcp.Tests
             var chargePointOperator = new CCP_HTTPClient(baseURL, TokenFor(OPCPRole.CPO));
 
             var installed           = await chargePointOperator.GetSignedContractData(
-                                                TestContractDataCodec.EncodeInstallationRequest(pcid)
+                                                TestContractDataCodec.EncodeInstallationRequest(vehicle)
                                             );
 
             Assert.That(installed.IsSuccess,  Is.True, $"Installation: {installed.Error}");
@@ -284,7 +286,7 @@ namespace cloud.charging.open.protocols.opcp.Tests
             Assert.That(switched.IsSuccess,  Is.True, $"Switch: {switched.Error}");
 
             var pluggedIn = await chargePointOperator.GetSignedContractData(
-                                      TestContractDataCodec.EncodeInstallationRequest(pcid)
+                                      TestContractDataCodec.EncodeInstallationRequest(vehicle)
                                   );
 
             Assert.That(pluggedIn.Data!.EMAId,  Is.EqualTo(emaId2),

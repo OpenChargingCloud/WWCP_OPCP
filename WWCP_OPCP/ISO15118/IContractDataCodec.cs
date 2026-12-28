@@ -31,6 +31,14 @@ namespace cloud.charging.open.protocols.opcp
     /// What a vehicle asked for when it plugged in.
     /// </summary>
     /// <param name="PCID">The vehicle, from the provisioning certificate it presented.</param>
+    /// <param name="ProvisioningCertificate">
+    /// The certificate the request was signed with. The codec has verified that signature, and nothing
+    /// else about it: whether a manufacturer issued it is for the pool to find out.
+    /// </param>
+    /// <param name="ProvisioningSubCAs">
+    /// The authorities above that certificate, as far as the vehicle sent them. ISO 15118-2 has no
+    /// field for them, so there it never does.
+    /// </param>
     /// <param name="RootCertificateIds">
     /// The V2G roots the vehicle says it trusts. The pool answers with contract data anchored to
     /// one of them, because contract data anchored anywhere else is data this car cannot verify.
@@ -43,6 +51,8 @@ namespace cloud.charging.open.protocols.opcp
     /// the same one, and so has the contract: a vehicle can read no other.
     /// </param>
     public sealed record CertificateInstallationRequest(PCID                                PCID,
+                                                        PnCCertificate                      ProvisioningCertificate,
+                                                        IEnumerable<PnCCertificate>         ProvisioningSubCAs,
                                                         IEnumerable<V2GRootCertificateId>   RootCertificateIds,
                                                         IEnumerable<EMA_Id>                 PrioritizedEMAIds,
                                                         Byte                                MaximumContractCertificateChains   = 1,
@@ -146,7 +156,8 @@ namespace cloud.charging.open.protocols.opcp
     {
 
         /// <summary>
-        /// Read what a vehicle asked for.
+        /// Read what a vehicle asked for, and verify that it was signed with the key of the
+        /// provisioning certificate in it.
         /// </summary>
         /// <param name="Request">The certificate installation request, as it arrived.</param>
         /// <param name="Decoded">What the vehicle asked for.</param>

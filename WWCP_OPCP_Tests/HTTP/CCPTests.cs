@@ -53,8 +53,11 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
             vehicle = pki.IssueProvisioningCertificate(pcid);
 
-            // The pool takes contracts only from a signer under a V2G root it was given.
+            // The pool takes contracts only from a signer under a V2G root it was given, and gives
+            // them only to vehicles under the root of a manufacturer.
             await SeedRootCertificates();
+
+            await PublishVehicle(vehicle);
 
         }
 
@@ -71,7 +74,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             => new (baseURL, TokenFor([ OPCPRole.MO ], null, [ emaId.ProviderId ]));
 
         private Byte[] PlugIn(params EMA_Id[] Preferred)
-            => TestContractDataCodec.EncodeInstallationRequest(pcid, PrioritizedEMAIds: Preferred);
+            => TestContractDataCodec.EncodeInstallationRequest(vehicle, PrioritizedEMAIds: Preferred);
 
         #endregion
 
@@ -830,7 +833,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             var cpo        = ChargePointOperator();
 
             Task<OPCPResponse<InstalledContract>> Trusting(params V2GRootCertificateId[] Roots)
-                => cpo.GetSignedContractData(TestContractDataCodec.EncodeInstallationRequest(pcid, Roots));
+                => cpo.GetSignedContractData(TestContractDataCodec.EncodeInstallationRequest(vehicle, Roots));
 
             var here       = V2GRootCertificateId.From(pki.V2GRoot.Certificate);
             var there      = V2GRootCertificateId.From(elsewhere);
@@ -940,6 +943,178 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
         #endregion
 
+        #region A_car_of_a_manufacturer_nobody_admitted_gets_no_contract(IncludeSubCAs)
+
+        /// <summary>
+        /// Anybody can make a certificate that names somebody else's car, and sign a request with it.
+        /// </summary>
+        [Test]
+        public async Task A_car_of_a_manufacturer_nobody_admitted_gets_no_contract([Values] Boolean IncludeSubCAs)
+        {
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            var impostor   = new PnCTestPKI(Name: "Impostor").IssueProvisioningCertificate(pcid);
+
+            var response   = await ChargePointOperator().GetSignedContractData(
+                                       TestContractDataCodec.EncodeInstallationRequest(impostor, IncludeSubCAs: IncludeSubCAs)
+                                   );
+
+            Assert.Multiple(() => {
+                Assert.That(response.IsSuccess,          Is.False);
+                Assert.That(response.HTTPStatusCode,     Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(response.Error?.ToString(),  Does.Contain("not acceptable"));
+            });
+
+        }
+
+        #endregion
+
+        #region A_car_whose_certificate_has_expired_gets_no_contract()
+
+        [Test]
+        public async Task A_car_whose_certificate_has_expired_gets_no_contract()
+        {
+
+            // A certificate counts in whole seconds, so this one is over at once.
+            var old        = pki.IssueProvisioningCertificate(pcid, TimeSpan.FromMilliseconds(1));
+
+            await PublishVehicle(old);
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            var response   = await ChargePointOperator().GetSignedContractData(TestContractDataCodec.EncodeInstallationRequest(old));
+
+            Assert.Multiple(() => {
+                Assert.That(response.HTTPStatusCode,     Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(response.Error?.ToString(),  Does.Contain("not valid at"));
+            });
+
+        }
+
+        #endregion
+
+        #region A_car_whose_certificate_has_been_revoked_gets_no_contract()
+
+        [Test]
+        public async Task A_car_whose_certificate_has_been_revoked_gets_no_contract()
+        {
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            var before     = await ChargePointOperator().GetSignedContractData(PlugIn());
+
+            oemResponder.Revoke(vehicle.Certificate, RevocationReason.KeyCompromise);
+
+            var after      = await ChargePointOperator().GetSignedContractData(PlugIn());
+
+            Assert.Multiple(() => {
+                Assert.That(before.Data?.Installed,   Is.True, before.Error?.ToString());
+                Assert.That(after.HTTPStatusCode,     Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(after.Error?.ToString(),  Does.Contain("revoked"));
+            });
+
+        }
+
+        #endregion
+
+        #region A_published_car_is_served_while_the_responder_is_down(Hangs)
+
+        /// <summary>
+        /// The provisioning certificate pool asked before it published the car. Whether every car of
+        /// a manufacturer can charge must not hang on one server. For a car nobody published, nobody
+        /// has ever asked.
+        /// </summary>
+        [Test]
+        public async Task A_published_car_is_served_while_the_responder_is_down([Values] Boolean Hangs)
+        {
+
+            await using var server  = new DisposableServer(await HTTPServer.StartNew());
+
+            var pool      = new CCP_HTTPAPI(server.HTTPServer,
+                                            rcpAPI.Store,
+                                            AccessTokenValidator:  tokenIssuer,
+                                            RevocationCheck:       async (_, _, cancellationToken) => {
+                                                                       if (Hangs)
+                                                                           await Task.Delay(TimeSpan.FromMinutes(1), cancellationToken);
+                                                                       return OCSPResult.Unknown("Out of order.");
+                                                                   },
+                                            Vehicles:              pcpAPI.Store);
+
+            await pool.Store.Add(NewContract(emaId, vehicle));
+
+            var cpo       = new CCP_HTTPClient(URL.Parse($"http://127.0.0.1:{server.HTTPServer.TCPPort}"), TokenFor(OPCPRole.CPO));
+            var plugIn    = TestContractDataCodec.EncodeInstallationRequest(vehicle, IncludeSubCAs: true);
+            var watch     = System.Diagnostics.Stopwatch.StartNew();
+
+            var published = await cpo.GetSignedContractData(plugIn);
+            var waited    = watch.Elapsed;
+
+            await pcpAPI.Store.Remove(pcid);
+
+            var unknown   = await cpo.GetSignedContractData(plugIn);
+
+            Assert.Multiple(() => {
+                Assert.That(published.Data?.Installed,   Is.True, published.Error?.ToString());
+                Assert.That(waited,                      Is.LessThan(TimeSpan.FromSeconds(4.5)), "The station has to answer the car by then.");
+                Assert.That(unknown.HTTPStatusCode,      Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(unknown.Error?.ToString(),   Does.Contain("could not be established"));
+            });
+
+        }
+
+        #endregion
+
+        #region A_car_nobody_published_has_to_bring_its_own_authorities()
+
+        /// <summary>
+        /// In ISO 15118-20 a car sends the authorities above its certificate, in ISO 15118-2 it cannot.
+        /// Then it is simply not found, which is an answer it can read.
+        /// </summary>
+        [Test]
+        public async Task A_car_nobody_published_has_to_bring_its_own_authorities()
+        {
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+            await pcpAPI.Store.Remove(pcid);
+
+            var alone      = await ChargePointOperator().GetSignedContractData(TestContractDataCodec.EncodeInstallationRequest(vehicle));
+            var complete   = await ChargePointOperator().GetSignedContractData(TestContractDataCodec.EncodeInstallationRequest(vehicle, IncludeSubCAs: true));
+
+            Assert.Multiple(() => {
+                Assert.That(alone.HTTPStatusCode,      Is.EqualTo(HTTPStatusCode.NotFound));
+                Assert.That(alone.Data?.Installed,     Is.False);
+                Assert.That(complete.Data?.Installed,  Is.True, complete.Error?.ToString());
+            });
+
+        }
+
+        #endregion
+
+        #region A_request_somebody_changed_on_the_way_is_refused()
+
+        [Test]
+        public async Task A_request_somebody_changed_on_the_way_is_refused()
+        {
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            var request    = JObject.Parse(Encoding.UTF8.GetString(PlugIn()));
+            var payload    = Encoding.UTF8.GetString(Convert.FromBase64String(request.Value<String>("payload")!));
+
+            request["payload"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(payload.Replace("\"maximumContractCertificateChains\":1",
+                                                                                               "\"maximumContractCertificateChains\":2")));
+
+            var response   = await ChargePointOperator().GetSignedContractData(Encoding.UTF8.GetBytes(request.ToString()));
+
+            Assert.Multiple(() => {
+                Assert.That(response.HTTPStatusCode,     Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(response.Error?.ToString(),  Does.Contain("signature"));
+            });
+
+        }
+
+        #endregion
+
         #region The_session_of_the_car_comes_back_in_the_answer()
 
         /// <summary>
@@ -953,7 +1128,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             static String? SessionOf(OPCPResponse<InstalledContract> Response)
                 => JObject.Parse(Encoding.UTF8.GetString(Response.Data!.CertificateInstallationRes)).Value<String>("sessionID");
 
-            var request    = TestContractDataCodec.EncodeInstallationRequest(pcid, SessionId: [ 0x01, 0xAB, 0xFF ]);
+            var request    = TestContractDataCodec.EncodeInstallationRequest(vehicle, SessionId: [ 0x01, 0xAB, 0xFF ]);
 
             var nothing    = await ChargePointOperator().GetSignedContractData(request);
 

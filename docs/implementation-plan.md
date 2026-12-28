@@ -216,7 +216,8 @@ honor and the **clients** must expose:
 
 ### CCP (`/v1/ccp`)
 * **Hot path** `POST /signedContractData` (CPO): headers `alwaysReturnEXI` (default true) + `broadcast`;
-  decodes `certificateInstallationReq` via the pluggable seam (§5.6), selects contract data matching the
+  decodes `certificateInstallationReq` via the pluggable seam (§5.6), validates the vehicle against the
+  admitted OEM roots (400 when it fails, Phase 12), selects contract data matching the
   EV's advertised V2G roots; ISO 15118-2 semantics: return exactly **one** item — the default contract;
   **polymorphic 404** (plain `OPCPError` vs. ISO-compliant EXI `CCPResponse` when `alwaysReturnEXI`).
 * `PUT /signedContractData` (CPS writes), `DELETE /signedContractData/{emaid}` (MO; `X-Skip-Revocation`
@@ -288,6 +289,8 @@ honor and the **clients** must expose:
 | The form of `signedData` is only shown (`cps.v1.json`, `SignedContractDataResponse`), and only for ISO 15118-2 | that form for -2: a `V2G_Message` in XML, without a session; for -20 the same idea, a `CertificateInstallationRes` in XML |
 | Hubject signs `SignedInfo` in the schema of XMLDSig alone, as ISO 15118 says; cbexigen and what is built upon it use the schema of the message | verify both, sign the former |
 | The answer "no contract" of ISO 15118-2 still needs certificates and keys (`ccp.v1.json`, 404) | one zero byte each, exactly as in the example |
+| ISO 15118-2 wants `DC=OEM` in a provisioning certificate ([V2G2-894]); the one in Hubject's example of a request (`ccp.v1.json`, `signedContractData`) has no domain component | not required: only the roots of manufacturers are looked at, and what a certificate is for follows from those |
+| ISO 15118-2 has the certificate validated "including the chain from the same field", but the field holds one certificate | the authorities above it come from the provisioning certificate pool |
 
 ### 5.5 PKI / crypto layer (BouncyCastle where .NET can't)
 Reused from **Hermod `PKI/PKIFactory`** (already BC 2.7.0-based): EC/Ed448 key generation, root/intermediate
@@ -740,8 +743,20 @@ The Certificate Provisioning Service, the other half of this phase:
   was ordered for.
 * *Not confirmed by anybody else:* everything of -20 on the wire, for which no examples are published.
   Ed448 is refused: -20 has 56 bytes for a key of 57.
-* *Still open:* the codec does not validate the vehicle's certificate chain in a request. [V2G2-894] asks
-  for it, but the pool that has the roots is behind another interface.
+
+**Phase 12 — done: only vehicles of a known manufacturer get a contract.**
+
+* **The contract pool validates who asks**, before it looks for contracts: the signature of the request
+  belongs to its certificate, and that certificate leads to an admitted OEM root, valid all the way.
+  Until now anybody could make a certificate with the PCID of somebody else's car. The contract key was
+  safe, being wrapped for the genuine one, but the contract itself was not.
+* **The authorities in between** come with the request in ISO 15118-20, and from the provisioning
+  certificate pool in ISO 15118-2. `AttachTo(pcp)` is enough. A vehicle that brings none and that nobody
+  has published is not found, and gets the answer of ISO 15118 for that.
+* **Revocation is asked about for the whole chain at once, for two seconds at most**, because a vehicle
+  gives up after five. Revoked is refused. Unknown is refused as well, unless the vehicle was published
+  with this very certificate: then the provisioning certificate pool did find out.
+* **The test container is signed too**, so that a pool without the real codec does the same.
 
 ## 9. Decisions taken (overridable)
 

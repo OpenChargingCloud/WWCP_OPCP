@@ -30,11 +30,17 @@ namespace cloud.charging.open.protocols.opcp
     {
 
         /// <summary>
+        /// The way from the leaf to the root, both included, when there is one. Each certificate was
+        /// issued by the next.
+        /// </summary>
+        public IReadOnlyList<PnCCertificate> Path { get; init; } = [];
+
+        /// <summary>
         /// The chain is acceptable.
         /// </summary>
-        /// <param name="Anchor">The root it chained to.</param>
-        public static ChainValidationResult Valid(PnCCertificate Anchor)
-            => new (true, "ok", Anchor);
+        /// <param name="Path">The way from the leaf to the root it chained to, both included.</param>
+        public static ChainValidationResult Valid(IReadOnlyList<PnCCertificate> Path)
+            => new (true, "ok", Path[^1]) { Path = Path };
 
         /// <summary>
         /// The chain is not acceptable.
@@ -145,7 +151,7 @@ namespace cloud.charging.open.protocols.opcp
 
                     }
 
-                    return ChainValidationResult.Valid(anchor);
+                    return ChainValidationResult.Valid(path);
 
                 }
 

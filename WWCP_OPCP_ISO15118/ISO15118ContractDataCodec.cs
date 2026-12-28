@@ -50,9 +50,8 @@ namespace cloud.charging.open.protocols.opcp.ISO15118
     /// </para>
     /// <para>
     /// The signature of a request proves that whoever sent it has the key of the certificate in it. It
-    /// does not prove that a manufacturer issued that certificate. A contract is of no use to anybody
-    /// else, though: its key is wrapped for the certificate in the provisioning certificate pool, not
-    /// for the one in the request.
+    /// does not prove that a manufacturer issued that certificate. The contract certificate pool, which
+    /// knows the roots of the manufacturers, sees to that.
     /// </para>
     /// </remarks>
     public class ISO15118ContractDataCodec : IContractDataCodec

@@ -116,14 +116,18 @@ var ccp     = new CCP_HTTPAPI(server, rcp.Store, AccessTokenValidator: validator
 // With WWCP_OPCP_ISO15118 the pool and the provisioning service speak to real vehicles:
 //   new CCP_HTTPAPI(server, rcp.Store, Codec: new ISO15118ContractDataCodec(), ...)
 
-ccp.AttachTo(pcp);   // a vehicle that loses its certificate loses its contracts
+ccp.AttachTo(pcp);   // vehicles are validated with what is in there, and one that
+                     // loses its certificate loses its contracts
 
 await using var cleaner = new PoolCleaner([ rcp, pcp, ccp ]);
 cleaner.Start();     // removes what has expired or been revoked, once an hour
 ```
 
 The contract pool needs the root pool because it accepts contracts only from a certificate
-provisioning service (`DC=CPS`) that chains to an admitted V2G root. If you also run the authority
+provisioning service (`DC=CPS`) that chains to an admitted V2G root, and gives them only to vehicles
+that chain to the admitted root of a manufacturer. A vehicle that speaks ISO 15118-2 does not send the
+authorities in between, so the pool needs the provisioning certificate pool for those: attach it, or
+hand over its store as `Vehicles`. If you also run the authority
 that issues contract certificates, tell the pool how to revoke them, or a deleted contract stays good:
 `RevokeContractCertificate: CCP_HTTPAPI.RevokedAt(responder)`. Pools only notice revoked certificates
 if they are given a `RevocationCheck`. The webhook service delivers over HTTPS and to addresses on the internet only;
@@ -146,8 +150,8 @@ XML signatures of [WWCP_ISO15118](https://github.com/OpenChargingCloud/WWCP_ISO1
 | Messages and signatures | checked against those of Hubject's service | as the standard has them, checked against WWCP_ISO15118 only | refused |
 | Wrapping of the contract key | checked against values from other software | as the standard has it, checked against values from other software | test container only |
 
-The codec checks that a request was signed with the key of the certificate in it, not that a
-manufacturer issued that certificate.
+The codec checks that a request was signed with the key of the certificate in it, and the contract pool
+that a manufacturer issued that certificate.
 
 Currently not in scope:
  - persistence — the pools keep their state in memory, behind store interfaces

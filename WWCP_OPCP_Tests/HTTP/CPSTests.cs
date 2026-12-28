@@ -194,7 +194,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             // All the way through: the car plugs in at a charging station and gets what the
             // provisioning service signed a moment ago.
             var installed = await ChargePointOperator().GetSignedContractData(
-                                      TestContractDataCodec.EncodeInstallationRequest(pcid)
+                                      TestContractDataCodec.EncodeInstallationRequest(vehicle)
                                   );
 
             Assert.That(installed.IsSuccess,  Is.True, installed.Error?.ToString());
@@ -597,7 +597,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                   );
 
             var installed = await ChargePointOperator().GetSignedContractData(
-                                      TestContractDataCodec.EncodeInstallationRequest(pcid)
+                                      TestContractDataCodec.EncodeInstallationRequest(vehicle)
                                   );
 
             Assert.That(installed.IsSuccess,  Is.True, installed.Error?.ToString());

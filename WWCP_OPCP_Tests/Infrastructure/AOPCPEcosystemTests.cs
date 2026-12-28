@@ -374,6 +374,16 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
         }
 
         /// <summary>
+        /// Publish a vehicle as its manufacturer would, without the validation that has tests of its own.
+        /// </summary>
+        /// <param name="Vehicle">The vehicle's own certificate and key.</param>
+        protected Task PublishVehicle(IssuedCertificate Vehicle)
+
+            => pcpAPI.Store.Add(new ProvisioningCertificate(Vehicle.Certificate,
+                                                            pki.OEMSubCA1.Certificate,
+                                                            pki.OEMSubCA2.Certificate));
+
+        /// <summary>
         /// Admit this infrastructure's three roots into the pool.
         ///
         /// Not done automatically, because the root certificate pool's own tests count what they

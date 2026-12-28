@@ -90,12 +90,17 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
             Assert.Multiple(() => {
 
                 Assert.That(request2!.PCID,                                Is.EqualTo(pcid));
+                Assert.That(request2.ProvisioningCertificate.CommonName,   Is.EqualTo(pcid.ToString()));
+                Assert.That(request2.ProvisioningSubCAs,                   Is.Empty, "There is no field for them.");
                 Assert.That(request2.SessionId,                            Is.EqualTo(TestVehicle.SessionId));
                 Assert.That(request2.XSDMsgDefNamespace,                   Is.EqualTo(XSD_MsgDefNamespace.ISO15118_2));
                 Assert.That(request2.RootCertificateIds.Single().Names(root2),    Is.True);
                 Assert.That(request2.PrioritizedEMAIds,                    Is.Empty);
 
                 Assert.That(request20!.PCID,                               Is.EqualTo(pcid));
+                Assert.That(request20.ProvisioningSubCAs.Select(subCA => subCA.SHA256Fingerprint),
+                                                                           Is.EqualTo(new[] { pki20.OEMSubCA2.Certificate.SHA256Fingerprint,
+                                                                                              pki20.OEMSubCA1.Certificate.SHA256Fingerprint }));
                 Assert.That(request20.SessionId,                           Is.EqualTo(TestVehicle.SessionId));
                 Assert.That(request20.XSDMsgDefNamespace?.IsISO15118_20,   Is.True);
                 Assert.That(request20.RootCertificateIds.Single().Names(root20),  Is.True);
