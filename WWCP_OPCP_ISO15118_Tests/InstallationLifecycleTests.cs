@@ -191,6 +191,71 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
 
         #endregion
 
+        #region A_contract_reaches_the_vehicles_of_every_root_the_service_signs_under()
+
+        /// <summary>
+        /// The service has a third root, for the other generation of ISO 15118. It cannot sign this
+        /// contract under that one, and does not let that keep it from the others.
+        /// </summary>
+        [Test]
+        public async Task A_contract_reaches_the_vehicles_of_every_root_the_service_signs_under()
+        {
+
+            var elsewhere   = new PnCTestPKI(pki.Algorithm, "Elsewhere");
+            var otherCurve  = new PnCTestPKI(isISO15118_20 ? SignatureAlgorithm.secp256r1 : SignatureAlgorithm.secp521r1, "Other");
+            var server      = await HTTPServer.StartNew();
+
+            await rcpAPI.Store.Add(new RootCertificate(RootCertificateType.V2G, elsewhere.V2GRoot.Certificate));
+
+            try
+            {
+
+                _ = new CPS_HTTPAPI(server,
+                                    new InMemoryCpsSignerStore(otherCurve.IssueCPSSigningCertificate(),
+                                                               cpsSigner,
+                                                               elsewhere. IssueCPSSigningCertificate()),
+                                    Codec:                      Codec,
+                                    ContractCertificatePool:    ccpAPI.Store,
+                                    Vehicles:                   pcpAPI.Store,
+                                    ContractCertificateIssuer:  CPS_HTTPAPI.IssuedBy(pki.V2GMOSubCA2),
+                                    AccessTokenValidator:       tokenIssuer);
+
+                var generated = await new CPS_HTTPClient(
+                                          URL.Parse($"http://127.0.0.1:{server.TCPPort}"),
+                                          TokenFor([ OPCPRole.MO_V2GPKI ], null, [ emaId.ProviderId ])
+                                      ).GenerateSignedContractData(
+                                          emaId,
+                                          pcid,
+                                          DateTimeOffset.UtcNow,
+                                          DateTimeOffset.UtcNow.AddYears(1),
+                                          MsgDefNamespace
+                                      );
+
+                Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
+
+            }
+            finally
+            {
+                await server.Stop();
+            }
+
+            Assert.That((await ccpAPI.Store.Get(emaId))!.Signatures,  Has.Exactly(2).Items);
+
+            foreach (var root in new[] { pki.V2GRoot.Certificate, elsewhere.V2GRoot.Certificate })
+            {
+
+                var installed = await ChargePointOperator().GetSignedContractData(Request(root), MsgDefNamespace);
+
+                Assert.That(installed.Data?.Installed,  Is.True, installed.Error?.ToString());
+                Assert.That(installed.Data!.CpsV2GRootCertificateFingerprint,                  Is.EqualTo(root.SHA256Fingerprint));
+                Assert.That(EMA_Id.Parse(Install(installed.Data.CertificateInstallationRes)),  Is.EqualTo(emaId));
+
+            }
+
+        }
+
+        #endregion
+
         #region A_vehicle_that_trusts_another_root_gets_nothing()
 
         [Test]

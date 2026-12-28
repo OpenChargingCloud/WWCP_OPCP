@@ -544,11 +544,15 @@ namespace cloud.charging.open.protocols.opcp
                 var filed = await FileContract(
                                       emaId.Value,
                                       SignRequest.PCID.Value,
-                                      signedData,
-                                      SignRequest.XSDMsgDefNamespace,
-                                      SignRequest.Metadata,
-                                      signer,
-                                      SignRequest.ContractData.ContractCertificate
+                                      SignRequest.ContractData.ContractCertificate,
+                                      [
+                                          new ContractSignature(
+                                              signedData,
+                                              SignRequest.XSDMsgDefNamespace,
+                                              signer.Root.Certificate.SHA256Fingerprint,
+                                              SignRequest.Metadata
+                                          )
+                                      ]
                                   );
 
                 if (filed is not null)
@@ -591,6 +595,11 @@ namespace cloud.charging.open.protocols.opcp
         /// from the provisioning certificate pool, the signature from a certificate anchored in
         /// the root certificate pool, and the result goes into the contract certificate pool.
         /// </summary>
+        /// <remarks>
+        /// An operator that names no V2G root gets its contract signed under all of them. It cannot
+        /// ask for them one after the other: every call issues another contract certificate, and
+        /// that replaces the contract instead of adding to it.
+        /// </remarks>
         private async Task<HTTPResponse> Generate(HTTPRequest                        Request,
                                                   GenerateSignedContractDataRequest  GenerateRequest,
                                                   OPCPTokenInfo                      TokenInfo)
@@ -631,11 +640,11 @@ namespace cloud.charging.open.protocols.opcp
 
             #endregion
 
-            #region A certificate to sign with, and an authority to issue with
+            #region Certificates to sign with, and an authority to issue with
 
-            var (signer, refusal) = await SelectSigner(Request, GenerateRequest.CpsV2GRootCertificateFingerprint);
+            var (signers, refusal) = await SelectSigners(Request, GenerateRequest.CpsV2GRootCertificateFingerprint);
 
-            if (signer is null)
+            if (signers.Length == 0)
                 return refusal!;
 
             if (ContractCertificateIssuer is null)
@@ -663,50 +672,72 @@ namespace cloud.charging.open.protocols.opcp
                               HTTPStatusCode.InternalServerError,
                               "The issued contract certificate has no certification authority above it!");
 
-            Byte[] signedData;
+            var      signatures   = new List<ContractSignature>();
+            String?  unsupported  = null;
 
             try
             {
 
-                var wrapped = ContractKeyCrypto.Wrap(contract.PrivateKey,
-                                                     contract.Certificate,
-                                                     vehicle.VehicleCertificate);
+                var wrapped       = ContractKeyCrypto.Wrap(contract.PrivateKey,
+                                                           contract.Certificate,
+                                                           vehicle.VehicleCertificate);
 
-                signedData  = Codec.SignContractData(
-                                  new ContractData(
-                                      contract.Certificate,
-                                      subCAs[^1],
-                                      wrapped.EncryptedPrivateKey,
-                                      wrapped.DHPublicKey,
-                                      subCAs.Length > 1 ? subCAs[0] : null,
-                                      GenerateRequest.EMAId
-                                  ),
-                                  GenerateRequest.EMAId,
-                                  GenerateRequest.PCID,
-                                  signer.Certificate,
-                                  signer.PrivateKey,
-                                  signer.SubCAs,
-                                  GenerateRequest.XSDMsgDefNamespace
-                              );
+                var contractData  = new ContractData(
+                                        contract.Certificate,
+                                        subCAs[^1],
+                                        wrapped.EncryptedPrivateKey,
+                                        wrapped.DHPublicKey,
+                                        subCAs.Length > 1 ? subCAs[0] : null,
+                                        GenerateRequest.EMAId
+                                    );
+
+                foreach (var signer in signers)
+                {
+                    try
+                    {
+                        signatures.Add(
+                            new ContractSignature(
+                                Codec.SignContractData(
+                                    contractData,
+                                    GenerateRequest.EMAId,
+                                    GenerateRequest.PCID,
+                                    signer.Certificate,
+                                    signer.PrivateKey,
+                                    signer.SubCAs,
+                                    GenerateRequest.XSDMsgDefNamespace
+                                ),
+                                GenerateRequest.XSDMsgDefNamespace,
+                                signer.Root.Certificate.SHA256Fingerprint,
+                                GenerateRequest.Metadata
+                            )
+                        );
+                    }
+                    catch (NotSupportedException e)
+                    {
+                        // One root may be for the other generation of ISO 15118. That is no reason
+                        // to withhold the contract from the cars of the others.
+                        unsupported ??= e.Message;
+                    }
+                }
 
             }
             catch (NotSupportedException e)
             {
-                // The car speaks another generation of ISO 15118 than this authority issues for,
-                // or than the request says.
-                return Refuse(Request, HTTPStatusCode.BadRequest, e.Message);
+                unsupported = e.Message;
             }
+
+            // The car speaks another generation of ISO 15118 than this authority issues for, or
+            // than the request says.
+            if (signatures.Count == 0)
+                return Refuse(Request, HTTPStatusCode.BadRequest, unsupported!);
 
             #endregion
 
             var filed = await FileContract(
                                   GenerateRequest.EMAId,
                                   GenerateRequest.PCID,
-                                  signedData,
-                                  GenerateRequest.XSDMsgDefNamespace,
-                                  GenerateRequest.Metadata,
-                                  signer,
-                                  contract.Certificate
+                                  contract.Certificate,
+                                  signatures
                               );
 
             if (filed is not null)
@@ -766,20 +797,64 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region (private) FileContract(EMAId, PCID, SignedData, XSDMsgDefNamespace, Metadata, Signer, ContractCertificate)
+        #region (private) SelectSigners(Request, Fingerprint)
 
         /// <summary>
-        /// Put a signed contract into the pool.
+        /// Pick the certificates to sign with: the one anchored to the V2G root the operator named,
+        /// or - when it named none - one for each root this service can sign under, the one it
+        /// prefers first.
+        /// </summary>
+        /// <returns>The signers, or why there are none.</returns>
+        /// <remarks>
+        /// Nobody chose these one by one, so those no car would accept are left out: certificates
+        /// that have expired, or that are not those of a provisioning service.
+        /// </remarks>
+        private async Task<(IssuedCertificate[] Signers, HTTPResponse? Response)>
+            SelectSigners(HTTPRequest  Request,
+                          String?      Fingerprint)
+        {
+
+            var (preferred, refusal) = await SelectSigner(Request, Fingerprint);
+
+            if (Fingerprint.IsNotNullOrEmpty())
+                return preferred is not null
+                           ? ([ preferred ], null)
+                           : ([],            refusal);
+
+            var now      = DateTimeOffset.UtcNow;
+
+            var signers  = (await Signers.GetAll()).
+                               Prepend   (preferred).
+                               OfType<IssuedCertificate>().
+                               Where     (signer => PnCChainValidator.MaySignContractData(signer.Certificate) &&
+                                                    signer.Certificate.NotBefore <= now &&
+                                                    signer.Certificate.NotAfter  >= now).
+                               DistinctBy(signer => signer.Root.Certificate.SHA256Fingerprint).
+                               ToArray();
+
+            return signers.Length > 0
+                       ? (signers, null)
+                       : ([],
+                          refusal ?? Refuse(Request,
+                                            HTTPStatusCode.InternalServerError,
+                                            "This contract provisioning service has no valid signing certificate!"));
+
+        }
+
+        #endregion
+
+        #region (private) FileContract(EMAId, PCID, ContractCertificate, Signatures)
+
+        /// <summary>
+        /// Put a signed contract into the pool, with all of its signatures at once: whoever hears
+        /// of the contract finds it complete.
         /// </summary>
         /// <returns>Nothing when it was filed, and why not when it was not.</returns>
         private async Task<(HTTPStatusCode StatusCode, String Reason)?>
-            FileContract(EMA_Id               EMAId,
-                         PCID                 PCID,
-                         Byte[]               SignedData,
-                         XSD_MsgDefNamespace  XSDMsgDefNamespace,
-                         String?              Metadata,
-                         IssuedCertificate    Signer,
-                         PnCCertificate       ContractCertificate)
+            FileContract(EMA_Id                            EMAId,
+                         PCID                              PCID,
+                         PnCCertificate                    ContractCertificate,
+                         IReadOnlyList<ContractSignature>  Signatures)
         {
 
             if (ContractCertificatePool is null)
@@ -790,11 +865,12 @@ namespace cloud.charging.open.protocols.opcp
                                    new SignedContractData(
                                        EMAId,
                                        PCID,
-                                       SignedData,
-                                       XSDMsgDefNamespace,
-                                       Metadata,
-                                       Signer.Root.Certificate.SHA256Fingerprint,
-                                       ContractCertificate: ContractCertificate
+                                       Signatures[0].SignedContractDataXML,
+                                       Signatures[0].XSDMsgDefNamespace,
+                                       Signatures[0].Metadata,
+                                       Signatures[0].CpsV2GRootCertificateFingerprint,
+                                       ContractCertificate:  ContractCertificate,
+                                       OtherSignatures:      Signatures.Skip(1)
                                    )
                                );
 

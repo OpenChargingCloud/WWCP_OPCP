@@ -291,6 +291,7 @@ honor and the **clients** must expose:
 | The answer "no contract" of ISO 15118-2 still needs certificates and keys (`ccp.v1.json`, 404) | one zero byte each, exactly as in the example |
 | ISO 15118-2 wants `DC=OEM` in a provisioning certificate ([V2G2-894]); the one in Hubject's example of a request (`ccp.v1.json`, `signedContractData`) has no domain component | not required: only the roots of manufacturers are looked at, and what a certificate is for follows from those |
 | Lookups may name a V2G root and a generation of ISO 15118 (`ccp.v1.json`), so a contract can have several signatures, but nothing says what filing another one does; `04_contract-certificate-pool.md` only has an update overwrite the certificate | the same contract certificate gains a signature, another one replaces them all; a lookup has one entry for each signature |
+| Without a V2G root "the CPS will decide" which one to sign under (`cps.v1.json`, `GenerateSignedContractDataRequest`), and the operator is not told which it was | all of them, since the operator has no way to add another one later |
 | ISO 15118-2 has the certificate validated "including the chain from the same field", but the field holds one certificate | the authorities above it come from the provisioning certificate pool |
 
 ### 5.5 PKI / crypto layer (BouncyCastle where .NET can't)
@@ -771,9 +772,20 @@ The Certificate Provisioning Service, the other half of this phase:
   the store, so that signatures filed at once are all kept. A store of your own has to call it as well.
 * **`lookupContract` and the contracts of a vehicle** honour `xsdMsgDefNamespace` and
   `cpsV2GRootCertificateFingerprint`, which they ignored, and list a contract once for each signature.
-* *Still open:* `generate/signedContractData` issues a new certificate with every call, so calling it for
-  a second root renews the contract instead of adding to it. The two generations of ISO 15118 need
-  certificates on different curves, so a contract for both of them still needs two EMAIDs.
+* *Still open:* the two generations of ISO 15118 need certificates on different curves, so a contract for
+  both of them still needs two EMAIDs.
+
+**Phase 14 — done: the provisioning service signs under all of its V2G roots.**
+
+* **`generate/signedContractData` without a V2G root** signs the contract under every root the service has
+  a signer for. An operator cannot ask for them one after the other: every call issues another
+  certificate, which renews the contract. With a root named, it is that one only, as before.
+* **The contract is filed once, with all of its signatures**, so there is one event, and whoever hears of
+  the contract finds it complete. The signer the service prefers comes first.
+* **Signers no car would accept are left out**: expired, not `DC=CPS`, or on the curve of the other
+  generation of ISO 15118. If none is left, the request is refused.
+* **`contractData/signed` still signs under one root**, because its answer has room for one signature. The
+  operator has the certificate, and can call it once for each root.
 
 ## 9. Decisions taken (overridable)
 

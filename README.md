@@ -131,7 +131,10 @@ hand over its store as `Vehicles`.
 
 Not every car knows every V2G root, so a contract may be signed under several of them. File it once for
 each, with the same contract certificate, and every car gets the signature it can verify. Another
-certificate is a renewal and replaces all of them. If you also run the authority
+certificate is a renewal and replaces all of them. A provisioning service that issues the contract
+certificate itself signs it under all of its V2G roots at once, unless the operator names one.
+
+If you also run the authority
 that issues contract certificates, tell the pool how to revoke them, or a deleted contract stays good:
 `RevokeContractCertificate: CCP_HTTPAPI.RevokedAt(responder)`. Pools only notice revoked certificates
 if they are given a `RevocationCheck`. The webhook service delivers over HTTPS and to addresses on the internet only;

@@ -47,7 +47,7 @@ namespace cloud.charging.open.protocols.opcp
         /// for what the same contract certificate was signed as for other vehicles, which is kept
         /// (see <see cref="SignedContractData.KeepingSignaturesOf"/>).
         /// </summary>
-        /// <param name="ContractData">Signed contract data.</param>
+        /// <param name="ContractData">Signed contract data, with one signature or several.</param>
         /// <returns>
         /// What was stored, or null when the EMAID already belongs to another vehicle. Letting a
         /// second car claim it would take the contract away from the first one. The check belongs

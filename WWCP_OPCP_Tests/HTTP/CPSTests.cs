@@ -729,6 +729,172 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
         #endregion
 
+        #region An_operator_that_names_no_root_gets_its_contract_signed_under_all_of_them()
+
+        /// <summary>
+        /// Every car the service can sign for finds the contract, and the operator did not have to
+        /// know which roots those are. It is announced once, and complete.
+        /// </summary>
+        [Test]
+        public async Task An_operator_that_names_no_root_gets_its_contract_signed_under_all_of_them()
+        {
+
+            var elsewhere  = new PnCTestPKI(Name: "Elsewhere");
+            var roots      = new[] { pki.V2GRoot.Certificate, elsewhere.V2GRoot.Certificate };
+            var announced  = new List<Int32>();
+
+            await rcpAPI.Store.Add(new RootCertificate(RootCertificateType.V2G, elsewhere.V2GRoot.Certificate));
+
+            await WithSigners([ cpsSigner, elsewhere.IssueCPSSigningCertificate() ], async (service, mobilityOperator) => {
+
+                service.OnContractStored += (contract, _) => {
+                    announced.Add(contract.Signatures.Count);
+                    return Task.CompletedTask;
+                };
+
+                var generated = await mobilityOperator.GenerateSignedContractData(emaId, pcid,
+                                                                                  DateTimeOffset.UtcNow,
+                                                                                  DateTimeOffset.UtcNow.AddYears(1));
+
+                Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
+
+            });
+
+            Assert.That(announced,  Is.EqualTo(new[] { 2 }));
+
+            foreach (var root in roots)
+            {
+
+                var installed = await ChargePointOperator().GetSignedContractData(
+                                          TestContractDataCodec.EncodeInstallationRequest(vehicle, [ V2GRootCertificateId.From(root) ])
+                                      );
+
+                Assert.That(installed.Data?.Installed,                          Is.True, installed.Error?.ToString());
+                Assert.That(installed.Data!.CpsV2GRootCertificateFingerprint,   Is.EqualTo(root.SHA256Fingerprint));
+
+            }
+
+            var held = await ccpAPI.Store.Get(emaId);
+
+            Assert.Multiple(() => {
+
+                Assert.That(held!.CpsV2GRootCertificateFingerprint,  Is.EqualTo(pki.V2GRoot.Certificate.SHA256Fingerprint),
+                            "The signer this service prefers comes first.");
+
+                // Each signature is by who is said to have made it, and all are about one certificate.
+                foreach (var signature in held.Signatures)
+                {
+                    Assert.That(Read(signature.SignedContractDataXML).ContractCertificate,  Is.EqualTo(held.ContractCertificate));
+                    Assert.That(new TestContractDataCodec().TryReadSigner(signature.SignedContractDataXML, out var signer, out var subCAs, out var why),  Is.True, why);
+                    Assert.That(PnCChainValidator.ValidateContractDataSigner(signer!, subCAs!, roots).Anchor?.SHA256Fingerprint,
+                                Is.EqualTo(signature.CpsV2GRootCertificateFingerprint));
+                }
+
+            });
+
+        }
+
+        #endregion
+
+        #region An_operator_that_names_a_root_gets_that_one_only()
+
+        [Test]
+        public async Task An_operator_that_names_a_root_gets_that_one_only()
+        {
+
+            var elsewhere  = new PnCTestPKI(Name: "Elsewhere");
+            var there      = elsewhere.V2GRoot.Certificate.SHA256Fingerprint;
+
+            await WithSigners([ cpsSigner, elsewhere.IssueCPSSigningCertificate() ], async (_, mobilityOperator) => {
+
+                var generated = await mobilityOperator.GenerateSignedContractData(emaId, pcid,
+                                                                                  DateTimeOffset.UtcNow,
+                                                                                  DateTimeOffset.UtcNow.AddYears(1),
+                                                                                  CpsV2GRootCertificateFingerprint: there);
+
+                Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
+
+            });
+
+            Assert.That((await ccpAPI.Store.Get(emaId))!.Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
+                        Is.EqualTo(new[] { there }));
+
+        }
+
+        #endregion
+
+        #region Signers_no_car_would_accept_are_left_out()
+
+        /// <summary>
+        /// One that has expired and one that is no provisioning service, both ahead of the good
+        /// one. Without the good one there is no contract, rather than a useless one.
+        /// </summary>
+        [Test]
+        public async Task Signers_no_car_would_accept_are_left_out()
+        {
+
+            var expired    = new PnCTestPKI(Name: "Expired").IssueCPSSigningCertificate(LifeTime: TimeSpan.FromMilliseconds(1));
+            var station    = new PnCTestPKI(Name: "Station").IssueSECCCertificate("DE*ICE*E45B*78C");
+
+            Task<OPCPResponse> Generate(CPS_HTTPClient MobilityOperator)
+                => MobilityOperator.GenerateSignedContractData(emaId, pcid, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddYears(1));
+
+            foreach (var useless in new[] { new[] { expired }, [ station ], [ station, expired ] })
+                await WithSigners(useless, async (_, mobilityOperator) => {
+                    Assert.That((await Generate(mobilityOperator)).HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.InternalServerError));
+                    Assert.That(await ccpAPI.Store.Get(emaId),                      Is.Null);
+                });
+
+            await WithSigners([ station, expired, cpsSigner ], async (_, mobilityOperator) => {
+                var generated = await Generate(mobilityOperator);
+                Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
+            });
+
+            Assert.That((await ccpAPI.Store.Get(emaId))!.Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
+                        Is.EqualTo(new[] { pki.V2GRoot.Certificate.SHA256Fingerprint }));
+
+        }
+
+        #endregion
+
+        #region (private) WithSigners(Signers, Do)
+
+        /// <summary>
+        /// Run a provisioning service of its own that signs with the given certificates and files
+        /// in the pool of this ecosystem, and an operator without a PKI that talks to it.
+        /// </summary>
+        private async Task WithSigners(IssuedCertificate[]                       Signers,
+                                       Func<CPS_HTTPAPI, CPS_HTTPClient, Task>   Do)
+        {
+
+            var server = await HTTPServer.StartNew();
+
+            try
+            {
+
+                var service = new CPS_HTTPAPI(server,
+                                              new InMemoryCpsSignerStore(Signers),
+                                              ContractCertificatePool:    ccpAPI.Store,
+                                              Vehicles:                   pcpAPI.Store,
+                                              ContractCertificateIssuer:  CPS_HTTPAPI.IssuedBy(pki.V2GMOSubCA2),
+                                              AccessTokenValidator:       tokenIssuer);
+
+                await Do(service,
+                         new CPS_HTTPClient(
+                             URL.Parse($"http://127.0.0.1:{server.TCPPort}"),
+                             TokenFor([ OPCPRole.MO_V2GPKI ], null, [ emaId.ProviderId ])
+                         ));
+
+            }
+            finally
+            {
+                await server.Stop();
+            }
+
+        }
+
+        #endregion
+
         #region Generating_the_same_contract_again_renews_it()
 
         /// <summary>
