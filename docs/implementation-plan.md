@@ -52,7 +52,8 @@ WWCP_OPCP/
 ├── Contributor License Agreement.txt
 ├── README.md                          # what OPCP is, layout table, build/test, "Your participation" boilerplate
 ├── SECURITY.md
-├── CLAUDE.md                          # orientation, build & test commands, ground rules
+├── AGENTS.md                          # orientation, build & test commands, ground rules
+├── CLAUDE.md                          # includes AGENTS.md
 ├── .gitignore
 ├── libs/                              # existing submodules: OPCP (spec), Hermod, Styx, MetrologicalCBOR.NET (for Styx),
 │                                      #   WWCP_ISO15118 (for the codec)
@@ -431,7 +432,7 @@ not be asking.
   trust domain, and a few pointers the operator was handed. The distinguished name, common name,
   organization, serial, both key-identifier encodings, validity, both fingerprints and the curve are
   all derived, so no entry can describe itself incorrectly.
-* Four undocumented Hermod behaviours around mounting an API are recorded in `CLAUDE.md` — one API
+* Four undocumented Hermod behaviours around mounting an API are recorded in `AGENTS.md` — one API
   per path, mount paths ending in a slash, routes relative to the mount, named path parameters.
   `AOPCPHTTPAPI` absorbs all four.
 * The client reads OAuth2's `{error, error_description}` as well as the OPCP error shape: the token
