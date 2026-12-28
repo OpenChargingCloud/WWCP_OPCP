@@ -35,7 +35,8 @@ namespace cloud.charging.open.protocols.opcp
     /// a trust anchor is reserved for an administrator of the ecosystem itself, because it decides
     /// what every participant will believe.
     /// </summary>
-    public class RCP_HTTPAPI : AOPCPHTTPAPI
+    public class RCP_HTTPAPI : AOPCPHTTPAPI,
+                               ICleanablePool
     {
 
         #region Data
@@ -101,6 +102,53 @@ namespace cloud.charging.open.protocols.opcp
             this.Store = Store ?? new InMemoryRootCertificateStore();
 
             RegisterURLTemplates();
+
+        }
+
+        #endregion
+
+
+        #region CleanUp(Timestamp = null, CancellationToken = default)
+
+        /// <summary>
+        /// Remove the roots that have expired.
+        /// </summary>
+        /// <param name="Timestamp">The moment to judge by, or now.</param>
+        /// <param name="CancellationToken">An optional token to cancel the cleaning.</param>
+        /// <returns>How many roots were removed.</returns>
+        /// <remarks>
+        /// Nothing below them is touched, and nothing is removed because it has been revoked. A
+        /// root answers to nobody who could say so, and the specification leaves withdrawing one
+        /// to people.
+        /// </remarks>
+        public async Task<UInt32> CleanUp(DateTimeOffset?    Timestamp           = null,
+                                          CancellationToken  CancellationToken   = default)
+        {
+
+            var timestamp  = Timestamp ?? DateTimeOffset.UtcNow;
+            var count      = 0U;
+
+            foreach (var rootCertificate in await Store.GetAll())
+            {
+
+                CancellationToken.ThrowIfCancellationRequested();
+
+                if (!rootCertificate.Id.HasValue || rootCertificate.ValidTo >= timestamp)
+                    continue;
+
+                var removed = await Store.Remove(rootCertificate.Id.Value);
+
+                if (removed is null)
+                    continue;
+
+                count++;
+
+                if (OnRootCertificateRemoved is not null)
+                    await OnRootCertificateRemoved.Invoke(removed);
+
+            }
+
+            return count;
 
         }
 

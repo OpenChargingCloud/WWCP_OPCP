@@ -17,11 +17,13 @@
 
 #region Usings
 
+using System.Security.Cryptography;
 using System.Text;
 
 using Newtonsoft.Json.Linq;
 
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+using org.GraphDefined.Vanaheimr.Hermod.PKI;
 
 using cloud.charging.open.protocols.opcp.Tests.Infrastructure;
 
@@ -138,7 +140,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                                  new WrappedContractKey(contractData!.ContractSignatureEncryptedPrivateKey,
                                                         contractData.DHPublicKey),
                                  vehicle.PrivateKey,
-                                 vehicle.Certificate
+                                 contractData.ContractCertificate
                              );
 
             // Another car cannot: its provisioning key reaches a different shared secret.
@@ -147,15 +149,15 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             Assert.Multiple(() => {
 
                 Assert.That(contractData.Contract,             Is.EqualTo(emaId));
-                Assert.That(unwrapped,                         Is.Not.Empty);
+                Assert.That(unwrapped,                         Has.Length.EqualTo(32));
                 Assert.That(contractData.ContractCertificate.CommonName,  Is.EqualTo(emaId.ToString()));
 
                 Assert.That(() => ContractKeyCrypto.Unwrap(
                                       new WrappedContractKey(contractData.ContractSignatureEncryptedPrivateKey,
                                                              contractData.DHPublicKey),
                                       otherCar.PrivateKey,
-                                      otherCar.Certificate),
-                            Throws.Exception,
+                                      contractData.ContractCertificate),
+                            Throws.InstanceOf<CryptographicException>(),
                             "Only the car the contract was wrapped for can unwrap it.");
 
             });
@@ -660,11 +662,10 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
         public async Task A_contract_signed_by_nobody_in_particular_is_refused()
         {
 
-            var untrusted     = await Signer().AddSignedContractData(SignedBy(pki.IssueUntrusted("Somebody"), pcid));
+            var untrusted     = await Signer().AddSignedContractData(SignedBy(pki.IssueUntrusted("Somebody", Profile: V2GLeafProfile.ContractDataSigner), pcid));
 
-            // An authority of a different trust domain is no better: a manufacturer does not
-            // provision contracts.
-            var wrongDomain   = await Signer().AddSignedContractData(SignedBy(pki.IssueProvisioningCertificate(pcid), pcid));
+            // Below a manufacturer's root, saying that one provisions contracts is not enough.
+            var wrongDomain   = await Signer().AddSignedContractData(SignedBy(BelowTheManufacturer(), pcid));
 
             var withoutChain  = await Signer().AddSignedContractData(SignedBy(cpsSigner, pcid, WithChain: false));
 
@@ -778,6 +779,502 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
         #endregion
 
+
+        #region Only_a_provisioning_service_may_sign_a_contract()
+
+        /// <summary>
+        /// All of these are below the V2G root, and none of them is a provisioning service. Was the
+        /// root all that counted, any charging station could write contracts.
+        /// </summary>
+        [Test]
+        public async Task Only_a_provisioning_service_may_sign_a_contract()
+        {
+
+            var chargingStation  = await Signer().AddSignedContractData(SignedBy(pki.IssueSECCCertificate("DE*ICE*E45B*78C"), pcid));
+            var anotherContract  = await Signer().AddSignedContractData(SignedBy(pki.IssueContractCertificate(emaId2),        pcid));
+
+            Assert.Multiple(async () => {
+
+                foreach (var response in new[] { chargingStation, anotherContract })
+                {
+                    Assert.That(response.HTTPStatusCode,       Is.EqualTo(HTTPStatusCode.BadRequest));
+                    Assert.That(response.Error?.FirstMessage,  Does.Contain("not a certificate provisioning service"));
+                }
+
+                Assert.That(await ccpAPI.Store.Get(emaId),  Is.Null);
+
+            });
+
+        }
+
+        #endregion
+
+
+        #region A_car_only_gets_contracts_it_is_able_to_verify()
+
+        /// <summary>
+        /// A car names the V2G roots it trusts. A contract signed below another one is one it
+        /// would refuse.
+        /// </summary>
+        [Test]
+        public async Task A_car_only_gets_contracts_it_is_able_to_verify()
+        {
+
+            var elsewhere  = new PnCTestPKI(Name: "Elsewhere").V2GRoot.Certificate;
+
+            await rcpAPI.Store.Add(new RootCertificate(RootCertificateType.V2G, elsewhere));
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            var cpo        = ChargePointOperator();
+
+            Task<OPCPResponse<InstalledContract>> Trusting(params V2GRootCertificateId[] Roots)
+                => cpo.GetSignedContractData(TestContractDataCodec.EncodeInstallationRequest(pcid, Roots));
+
+            var here       = V2GRootCertificateId.From(pki.V2GRoot.Certificate);
+            var there      = V2GRootCertificateId.From(elsewhere);
+
+            var both       = await Trusting(there, here);
+            var one        = await Trusting(here);
+            var other      = await Trusting(there);
+            var unheardOf  = await Trusting(new V2GRootCertificateId("CN=Nobody", "1"));
+            var silent     = await Trusting();
+
+            Assert.Multiple(() => {
+                Assert.That(both.     Data!.Installed,  Is.True);
+                Assert.That(one.      Data!.Installed,  Is.True);
+                Assert.That(other.    Data!.Installed,  Is.False, "It has never heard of the root this contract is signed under.");
+                Assert.That(unheardOf.Data!.Installed,  Is.False);
+                Assert.That(silent.   Data!.Installed,  Is.True,  "Nothing named is nothing to go by.");
+            });
+
+        }
+
+        #endregion
+
+        #region A_root_is_recognized_however_its_name_is_written()
+
+        [Test]
+        public void A_root_is_recognized_however_its_name_is_written()
+        {
+
+            var root     = pki.V2GRoot.Certificate;
+            var usual    = V2GRootCertificateId.From(root);
+
+            Assert.Multiple(() => {
+                Assert.That(usual.Names(root),                                                                  Is.True);
+                Assert.That((usual with { IssuerName   = usual.IssuerName.Replace("=", " = ") }).Names(root),   Is.True);
+                Assert.That((usual with { SerialNumber = "00" + usual.SerialNumber }).Names(root),              Is.True);
+                Assert.That((usual with { SerialNumber = usual.SerialNumber + "1" }).Names(root),               Is.False);
+                Assert.That((usual with { IssuerName   = "CN=Somebody Else" }).Names(root),                     Is.False);
+                Assert.That((usual with { IssuerName   = "not a name" }).Names(root),                           Is.False);
+                Assert.That(usual.Names(pki.OEMRoot.Certificate),                                               Is.False);
+            });
+
+        }
+
+        #endregion
+
+        #region A_manufacturer_only_collects_what_its_car_can_use()
+
+        [Test]
+        public async Task A_manufacturer_only_collects_what_its_car_can_use()
+        {
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            var oem           = Manufacturer();
+            var root          = pki.V2GRoot.Certificate.SHA256Fingerprint;
+
+            var fitting       = await oem.ProvideSignedContractData(emaId, pcid,
+                                                                    XSDMsgDefNamespace:                XSD_MsgDefNamespace.ISO15118_2,
+                                                                    CpsV2GRootCertificateFingerprint:  root.ToLowerInvariant());
+            var otherIso      = await oem.ProvideSignedContractData(emaId, pcid, XSDMsgDefNamespace: XSD_MsgDefNamespace.ISO15118_20);
+            var otherRoot     = await oem.ProvideSignedContractData(emaId, pcid, CpsV2GRootCertificateFingerprint: pki.OEMRoot.Certificate.SHA256Fingerprint);
+
+            Assert.Multiple(() => {
+                Assert.That(fitting.  IsSuccess,       Is.True, fitting.Error?.ToString());
+                Assert.That(otherIso. HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.NotFound));
+                Assert.That(otherRoot.HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.NotFound));
+            });
+
+        }
+
+        #endregion
+
+        #region A_contract_a_manufacturer_collects_counts_as_delivered()
+
+        [Test]
+        public async Task A_contract_a_manufacturer_collects_counts_as_delivered()
+        {
+
+            var delivered = new List<EMA_Id>();
+
+            Task OnDelivered(SignedContractData contract)
+            {
+                delivered.Add(contract.EMAId);
+                return Task.CompletedTask;
+            }
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            ccpAPI.OnContractDelivered += OnDelivered;
+
+            try
+            {
+
+                await Manufacturer().ProvideSignedContractData(emaId, PCID.Parse("ECD99999999999999"));
+                Assert.That(delivered,  Is.Empty, "Nothing was handed over.");
+
+                await Manufacturer().ProvideSignedContractData(emaId, pcid);
+                Assert.That(delivered,  Is.EqualTo(new[] { emaId }));
+
+            }
+            finally
+            {
+                ccpAPI.OnContractDelivered -= OnDelivered;
+            }
+
+        }
+
+        #endregion
+
+        #region The_session_of_the_car_comes_back_in_the_answer()
+
+        /// <summary>
+        /// ISO 15118 wants every message of a session to carry its identification, so a car would
+        /// drop an answer without the right one.
+        /// </summary>
+        [Test]
+        public async Task The_session_of_the_car_comes_back_in_the_answer()
+        {
+
+            static String? SessionOf(OPCPResponse<InstalledContract> Response)
+                => JObject.Parse(Encoding.UTF8.GetString(Response.Data!.CertificateInstallationRes)).Value<String>("sessionID");
+
+            var request    = TestContractDataCodec.EncodeInstallationRequest(pcid, SessionId: [ 0x01, 0xAB, 0xFF ]);
+
+            var nothing    = await ChargePointOperator().GetSignedContractData(request);
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            var installed  = await ChargePointOperator().GetSignedContractData(request);
+            var collected  = await Manufacturer().ProvideSignedContractData(emaId, pcid, "0123456789abcdef");
+            var without    = await Manufacturer().ProvideSignedContractData(emaId, pcid);
+
+            Assert.Multiple(() => {
+                Assert.That(SessionOf(nothing),    Is.EqualTo("01ABFF"), "A refusal belongs to a session as well.");
+                Assert.That(SessionOf(installed),  Is.EqualTo("01ABFF"));
+                Assert.That(SessionOf(collected),  Is.EqualTo("0123456789ABCDEF"));
+                Assert.That(SessionOf(without),    Is.Null);
+            });
+
+        }
+
+        #endregion
+
+        #region A_session_that_is_none_is_refused(SessionId)
+
+        [TestCase("0123456789ABCDEF01")]
+        [TestCase("ABC")]
+        [TestCase("not hex!")]
+        public async Task A_session_that_is_none_is_refused(String SessionId)
+        {
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            var response = await Manufacturer().ProvideSignedContractData(emaId, pcid, SessionId);
+
+            Assert.Multiple(() => {
+                Assert.That(response.HTTPStatusCode,       Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(response.Error?.FirstMessage,  Does.StartWith("Invalid SessionID format"));
+            });
+
+        }
+
+        #endregion
+
+
+        #region Deleting_a_contract_revokes_its_certificate()
+
+        /// <summary>
+        /// A deleted contract whose certificate is still good can still be charged under.
+        /// </summary>
+        [Test]
+        public async Task Deleting_a_contract_revokes_its_certificate()
+        {
+
+            var contract  = NewContract(emaId, vehicle);
+            await Signer().AddSignedContractData(contract);
+
+            var before    = moResponder.IsRevoked(contract.ContractCertificate!);
+            var deleted   = await MobilityOperator().DeleteSignedContractData(emaId);
+
+            Assert.Multiple(async () => {
+                Assert.That(before,                                                 Is.False);
+                Assert.That(deleted.IsSuccess,                                      Is.True, deleted.Error?.ToString());
+                Assert.That(moResponder.IsRevoked(contract.ContractCertificate!),   Is.True);
+                Assert.That(await ccpAPI.Store.Get(emaId),                          Is.Null);
+            });
+
+        }
+
+        #endregion
+
+        #region A_contract_can_be_deleted_without_revoking_it()
+
+        [Test]
+        public async Task A_contract_can_be_deleted_without_revoking_it()
+        {
+
+            var contract  = NewContract(emaId, vehicle);
+            await Signer().AddSignedContractData(contract);
+
+            var deleted   = await MobilityOperator().DeleteSignedContractData(emaId, SkipRevocation: true);
+
+            Assert.Multiple(async () => {
+                Assert.That(deleted.IsSuccess,                                      Is.True, deleted.Error?.ToString());
+                Assert.That(moResponder.IsRevoked(contract.ContractCertificate!),   Is.False);
+                Assert.That(await ccpAPI.Store.Get(emaId),                          Is.Null);
+            });
+
+        }
+
+        #endregion
+
+        #region A_contract_of_an_operators_own_PKI_is_for_that_operator_to_revoke()
+
+        [Test]
+        public async Task A_contract_of_an_operators_own_PKI_is_for_that_operator_to_revoke()
+        {
+
+            var revokedBefore  = moResponder.RevokedCount;
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle, OwnPKI: true));
+
+            var deleted        = await MobilityOperator().DeleteSignedContractData(emaId);
+
+            Assert.Multiple(async () => {
+                Assert.That(deleted.IsSuccess,               Is.True, deleted.Error?.ToString());
+                Assert.That(moResponder.RevokedCount,        Is.EqualTo(revokedBefore));
+                Assert.That(await ccpAPI.Store.Get(emaId),   Is.Null);
+            });
+
+        }
+
+        #endregion
+
+        #region A_contract_that_cannot_be_revoked_stays_unless_its_car_is_gone()
+
+        /// <summary>
+        /// Deleting it anyway would leave a good certificate that nobody remembers. When the car is
+        /// gone the contract goes too, and somebody is told what is left to do.
+        /// </summary>
+        [Test]
+        public async Task A_contract_that_cannot_be_revoked_stays_unless_its_car_is_gone()
+        {
+
+            // A pool of its own, whose authority is out of order.
+            await using var server  = new DisposableServer(await HTTPServer.StartNew());
+
+            var vehicles  = new PCP_HTTPAPI(server.HTTPServer, rcpAPI.Store, AccessTokenValidator: tokenIssuer);
+
+            var pool      = new CCP_HTTPAPI(server.HTTPServer,
+                                            rcpAPI.Store,
+                                            AccessTokenValidator:       tokenIssuer,
+                                            RevokeContractCertificate:  (_, _, _) => throw new InvalidOperationException("The HSM is on fire."));
+
+            pool.AttachTo(vehicles);
+
+            var failures  = new List<(EMA_Id, String)>();
+
+            pool.OnContractRevocationFailed += (contract, reason) => {
+                failures.Add((contract.EMAId, reason));
+                return Task.CompletedTask;
+            };
+
+            var url       = URL.Parse($"http://127.0.0.1:{server.HTTPServer.TCPPort}");
+            var oem       = new PCP_HTTPClient(url, TokenFor([ OPCPRole.OEM ], [ pcid.WMI ]));
+
+            await oem.AddOEMProvCert(new ProvisioningCertificate(vehicle.Certificate,
+                                                                 pki.OEMSubCA1.Certificate,
+                                                                 pki.OEMSubCA2.Certificate));
+
+            await pool.Store.Add(NewContract(emaId, vehicle));
+
+            var deleted   = await new CCP_HTTPClient(url, TokenFor([ OPCPRole.MO ], null, [ emaId.ProviderId ])).
+                                      DeleteSignedContractData(emaId);
+
+            var kept      = await pool.Store.Get(emaId);
+
+            var forgotten = await oem.DeleteOEMProvCert(pcid);
+
+            Assert.Multiple(async () => {
+                Assert.That(deleted.HTTPStatusCode,        Is.EqualTo(HTTPStatusCode.InternalServerError));
+                Assert.That(kept,                          Is.Not.Null);
+                Assert.That(forgotten.IsSuccess,           Is.True, forgotten.Error?.ToString());
+                Assert.That(await pool.Store.Get(emaId),   Is.Null);
+                Assert.That(failures,                      Is.EqualTo(new[] { (emaId, "The HSM is on fire.") }));
+            });
+
+        }
+
+        private sealed class DisposableServer(HTTPServer HTTPServer) : IAsyncDisposable
+        {
+
+            public HTTPServer HTTPServer { get; } = HTTPServer;
+
+            public async ValueTask DisposeAsync()
+                => await HTTPServer.Stop();
+
+        }
+
+        #endregion
+
+        #region A_renewed_contract_is_not_removed_in_place_of_the_old_one()
+
+        [Test]
+        public async Task A_renewed_contract_is_not_removed_in_place_of_the_old_one()
+        {
+
+            var store    = new InMemoryContractDataStore();
+            var old      = NewContract(emaId, vehicle);
+            var renewed  = NewContract(emaId, vehicle);
+
+            await store.Add(old);
+            await store.Add(renewed);
+
+            Assert.Multiple(async () => {
+                Assert.That(await store.Remove(emaId, old.    ContractCertificate),  Is.Null);
+                Assert.That(await store.Get   (emaId),                               Is.Not.Null);
+                Assert.That(await store.Remove(emaId, renewed.ContractCertificate),  Is.Not.Null);
+            });
+
+        }
+
+        #endregion
+
+
+        #region A_contract_that_is_over_is_neither_accepted_nor_handed_out()
+
+        [Test]
+        public async Task A_contract_that_is_over_is_neither_accepted_nor_handed_out()
+        {
+
+            // Certificates count in whole seconds, so this one ends before it is used.
+            var over       = NewContract(emaId, vehicle, LifeTime: TimeSpan.FromMilliseconds(1));
+
+            await Task.Delay(TimeSpan.FromSeconds(1.1));
+
+            var refused    = await Signer().AddSignedContractData(over);
+
+            // What expires while it is in the pool gets past that check.
+            await ccpAPI.Store.Add(over);
+
+            var installed  = await ChargePointOperator().GetSignedContractData(PlugIn());
+
+            Assert.Multiple(() => {
+                Assert.That(refused.HTTPStatusCode,       Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(refused.Error?.FirstMessage,  Is.EqualTo("The validUntil date of contract certificate is in the past."));
+                Assert.That(installed.Data!.Installed,    Is.False);
+            });
+
+        }
+
+        #endregion
+
+        #region Contracts_that_are_over_or_revoked_are_cleaned_away()
+
+        [Test]
+        public async Task Contracts_that_are_over_or_revoked_are_cleaned_away()
+        {
+
+            var removed   = new List<EMA_Id>();
+            var lost      = new List<EMA_Id>();
+
+            Task OnRemoved(SignedContractData contract)     { removed.Add(contract.EMAId); return Task.CompletedTask; }
+            Task OnLost   (PCID _, EMA_Id emaId)            { lost.   Add(emaId);          return Task.CompletedTask; }
+
+            var first     = NewContract(emaId,  vehicle, LifeTime: TimeSpan.FromDays(30));
+            var second    = NewContract(emaId2, vehicle, LifeTime: TimeSpan.FromDays(60));
+
+            await Signer().AddSignedContractData(first);
+            await Signer().AddSignedContractData(second);
+
+            ccpAPI.OnContractRemoved      += OnRemoved;
+            ccpAPI.OnDefaultContractLost  += OnLost;
+
+            try
+            {
+
+                var nothing  = await ccpAPI.CleanUp();
+                var expired  = await ccpAPI.CleanUp(DateTimeOffset.UtcNow.AddDays(31));
+
+                Assert.Multiple(() => {
+                    Assert.That(nothing,  Is.Zero);
+                    Assert.That(expired,  Is.EqualTo(1));
+                    Assert.That(removed,  Is.EqualTo(new[] { emaId }));
+                    Assert.That(lost,     Is.EqualTo(new[] { emaId }), "It was the default.");
+                });
+
+                moResponder.Revoke(second.ContractCertificate!, RevocationReason.CessationOfOperation);
+
+                var revoked  = await ccpAPI.CleanUp();
+
+                Assert.Multiple(async () => {
+                    Assert.That(revoked,                       Is.EqualTo(1));
+                    Assert.That(removed,                       Is.EqualTo(new[] { emaId, emaId2 }));
+                    Assert.That(await ccpAPI.Store.GetAll(),   Is.Empty);
+                });
+
+            }
+            finally
+            {
+                ccpAPI.OnContractRemoved      -= OnRemoved;
+                ccpAPI.OnDefaultContractLost  -= OnLost;
+            }
+
+        }
+
+        #endregion
+
+        #region A_contract_nobody_can_say_anything_about_stays()
+
+        /// <summary>
+        /// There is no responder for an operator's own authority here. That is not a verdict.
+        /// </summary>
+        [Test]
+        public async Task A_contract_nobody_can_say_anything_about_stays()
+        {
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle, OwnPKI: true));
+
+            Assert.That(await ccpAPI.CleanUp(),             Is.Zero);
+            Assert.That(await ccpAPI.Store.Get(emaId),      Is.Not.Null);
+
+        }
+
+        #endregion
+
+
+        #region (private) BelowTheManufacturer()
+
+        /// <summary>
+        /// A certificate that calls itself a provisioning service, issued below a manufacturer's root.
+        /// </summary>
+        private IssuedCertificate BelowTheManufacturer()
+        {
+
+            var keyPair = PKIFactory.GenerateECCKeyPair("secp256r1");
+
+            return new IssuedCertificate(
+                       V2GLeafProfile.ContractDataSigner.Issue("Somebody", keyPair.Public, pki.OEMSubCA2, TimeSpan.FromDays(1)),
+                       keyPair,
+                       pki.OEMSubCA2
+                   );
+
+        }
+
+        #endregion
 
         #region (private) SignedBy(Signer, PCID, WithChain = true)
 

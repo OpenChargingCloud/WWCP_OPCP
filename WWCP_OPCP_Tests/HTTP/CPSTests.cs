@@ -17,11 +17,13 @@
 
 #region Usings
 
+using System.Security.Cryptography;
 using System.Text;
 
 using Newtonsoft.Json.Linq;
 
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+using org.GraphDefined.Vanaheimr.Hermod.PKI;
 
 using cloud.charging.open.protocols.opcp.Tests.Infrastructure;
 
@@ -274,7 +276,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                                    new WrappedContractKey(contractData.ContractSignatureEncryptedPrivateKey,
                                                           contractData.DHPublicKey),
                                    vehicle.PrivateKey,
-                                   vehicle.Certificate
+                                   contractData.ContractCertificate
                                );
 
             var otherCar     = pki.IssueProvisioningCertificate(pcid2);
@@ -288,8 +290,8 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                                       new WrappedContractKey(contractData.ContractSignatureEncryptedPrivateKey,
                                                              contractData.DHPublicKey),
                                       otherCar.PrivateKey,
-                                      otherCar.Certificate),
-                            Throws.Exception);
+                                      contractData.ContractCertificate),
+                            Throws.InstanceOf<CryptographicException>());
 
             });
 
@@ -545,7 +547,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                                    new WrappedContractKey(contractData.ContractSignatureEncryptedPrivateKey,
                                                           contractData.DHPublicKey),
                                    vehicle.PrivateKey,
-                                   vehicle.Certificate
+                                   contractData.ContractCertificate
                                );
 
             Assert.Multiple(() => {
@@ -849,6 +851,90 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             Assert.Multiple(() => {
                 Assert.That(withoutPKI.HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.Forbidden));
                 Assert.That(withPKI.   HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.Forbidden));
+            });
+
+        }
+
+        #endregion
+
+
+        #region A_service_does_not_sign_with_a_certificate_nobody_accepts()
+
+        /// <summary>
+        /// A signing certificate that does not say it belongs to a provisioning service is a
+        /// mistake in the configuration, and better noticed here than by a car.
+        /// </summary>
+        [Test]
+        public async Task A_service_does_not_sign_with_a_certificate_nobody_accepts()
+        {
+
+            async Task<OPCPResponse<SignedContractDataResponse>> SignWith(IssuedCertificate Signer)
+            {
+
+                var server = await HTTPServer.StartNew();
+
+                try
+                {
+
+                    _ = new CPS_HTTPAPI(server,
+                                        new InMemoryCpsSignerStore(Signer),
+                                        ContractCertificatePool:  new InMemoryContractDataStore(),
+                                        AccessTokenValidator:     tokenIssuer);
+
+                    return await new CPS_HTTPClient(
+                                     URL.Parse($"http://127.0.0.1:{server.TCPPort}"),
+                                     TokenFor([ OPCPRole.MO, OPCPRole.MO_ExternalPKI ], null, [ emaId.ProviderId ])
+                                 ).SignContractData(OwnContractData(emaId, vehicle), PCID: pcid);
+
+                }
+                finally
+                {
+                    await server.Stop();
+                }
+
+            }
+
+            var refused  = await SignWith(pki.IssueSECCCertificate("DE*ICE*E45B*78C"));
+            var signed   = await SignWith(cpsSigner);
+
+            Assert.Multiple(() => {
+                Assert.That(refused.HTTPStatusCode,       Is.EqualTo(HTTPStatusCode.InternalServerError));
+                Assert.That(refused.Error?.FirstMessage,  Does.Contain("not that of a certificate provisioning service"));
+                Assert.That(signed.IsSuccess,             Is.True, "Nothing but the certificate is different: " + signed.Error);
+            });
+
+        }
+
+        #endregion
+
+        #region A_car_on_another_curve_is_refused_and_not_a_server_error()
+
+        /// <summary>
+        /// This service issues contracts on secp256r1, and their keys do not fit into what a car
+        /// on another curve expects.
+        /// </summary>
+        [Test]
+        public async Task A_car_on_another_curve_is_refused_and_not_a_server_error()
+        {
+
+            var keyPair  = PKIFactory.GenerateECCKeyPair("secp521r1");
+
+            await pcpAPI.Store.Add(new ProvisioningCertificate(
+                                       V2GLeafProfile.Provisioning.Issue(pcid2.ToString(), keyPair.Public, pki.OEMSubCA2, TimeSpan.FromDays(1)),
+                                       pki.OEMSubCA1.Certificate,
+                                       pki.OEMSubCA2.Certificate));
+
+            var response = await MobilityOperatorWithoutPKI().GenerateSignedContractData(
+                                     emaId,
+                                     pcid2,
+                                     DateTimeOffset.UtcNow,
+                                     DateTimeOffset.UtcNow.AddYears(1)
+                                 );
+
+            Assert.Multiple(async () => {
+                Assert.That(response.HTTPStatusCode,         Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(response.Error?.FirstMessage,    Does.Contain("secp521r1"));
+                Assert.That(await ccpAPI.Store.Get(emaId),   Is.Null);
             });
 
         }

@@ -67,8 +67,12 @@ namespace cloud.charging.open.protocols.opcp
         /// Depublish the provisioning certificate of the given vehicle.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
+        /// <param name="Certificate">
+        /// When given, it is only depublished while it is still this one, and not one that has
+        /// replaced it in the meantime.
+        /// </param>
         /// <returns>What was removed, or null when there was nothing.</returns>
-        Task<ProvisioningCertificate?> Remove(PCID PCID);
+        Task<ProvisioningCertificate?> Remove(PCID PCID, ProvisioningCertificate? Certificate = null);
 
         /// <summary>
         /// All vehicles the pool holds a certificate for, optionally of one manufacturer only.
@@ -159,19 +163,33 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region Remove  (PCID)
+        #region Remove  (PCID, Certificate = null)
 
         /// <summary>
         /// Depublish the provisioning certificate of the given vehicle.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
-        public Task<ProvisioningCertificate?> Remove(PCID PCID)
+        /// <param name="Certificate">When given, only while it is still this one.</param>
+        public Task<ProvisioningCertificate?> Remove(PCID                      PCID,
+                                                     ProvisioningCertificate?  Certificate   = null)
+        {
 
-            => Task.FromResult(
-                   certificates.TryRemove(PCID, out var certificate)
-                       ? certificate
-                       : null
-               );
+            if (Certificate is not null)
+                return Task.FromResult(
+                           certificates.TryGetValue(PCID, out var current)                             &&
+                           current.VehicleCertificate == Certificate.VehicleCertificate                &&
+                           certificates.TryRemove(new KeyValuePair<PCID, ProvisioningCertificate>(PCID, current))
+                               ? current
+                               : null
+                       );
+
+            return Task.FromResult(
+                       certificates.TryRemove(PCID, out var certificate)
+                           ? certificate
+                           : null
+                   );
+
+        }
 
         #endregion
 

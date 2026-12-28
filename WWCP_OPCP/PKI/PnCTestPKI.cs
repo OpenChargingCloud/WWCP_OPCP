@@ -187,7 +187,7 @@ namespace cloud.charging.open.protocols.opcp
         public IssuedCertificate IssueProvisioningCertificate(PCID       PCID,
                                                               TimeSpan?  LifeTime   = null)
 
-            => Leaf(PCID.ToString(), OEMSubCA2, LifeTime);
+            => Leaf(V2GLeafProfile.Provisioning, PCID.ToString(), OEMSubCA2, LifeTime);
 
         #endregion
 
@@ -206,7 +206,8 @@ namespace cloud.charging.open.protocols.opcp
                                                           Boolean    OwnPKI     = false,
                                                           TimeSpan?  LifeTime   = null)
 
-            => Leaf(EMAId.ToString(),
+            => Leaf(V2GLeafProfile.Contract,
+                    EMAId.ToString(),
                     OwnPKI ? MOSubCA2 : V2GMOSubCA2,
                     LifeTime);
 
@@ -222,7 +223,7 @@ namespace cloud.charging.open.protocols.opcp
         public IssuedCertificate IssueSECCCertificate(String     SECCId,
                                                       TimeSpan?  LifeTime   = null)
 
-            => Leaf(SECCId, CPOSubCA2, LifeTime);
+            => Leaf(V2GLeafProfile.ChargingStation, SECCId, CPOSubCA2, LifeTime);
 
         #endregion
 
@@ -236,7 +237,8 @@ namespace cloud.charging.open.protocols.opcp
         public IssuedCertificate IssueCPSSigningCertificate(String?    Name       = null,
                                                             TimeSpan?  LifeTime   = null)
 
-            => Leaf(Name ?? "CPS Provisioning Signer",
+            => Leaf(V2GLeafProfile.ContractDataSigner,
+                    Name ?? "CPS Provisioning Signer",
                     CPSSubCA2,
                     LifeTime ?? TimeSpan.FromDays(90));
 
@@ -252,10 +254,12 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         /// <param name="CommonName">The common name.</param>
         /// <param name="LifeTime">An optional lifetime.</param>
-        public IssuedCertificate IssueUntrusted(String     CommonName,
-                                                TimeSpan?  LifeTime   = null)
+        /// <param name="Profile">What the certificate claims to be for.</param>
+        public IssuedCertificate IssueUntrusted(String           CommonName,
+                                                TimeSpan?        LifeTime   = null,
+                                                V2GLeafProfile?  Profile    = null)
 
-            => Leaf(CommonName, UntrustedRoot, LifeTime);
+            => Leaf(Profile ?? V2GLeafProfile.Other, CommonName, UntrustedRoot, LifeTime);
 
         #endregion
 
@@ -331,7 +335,7 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region (private) Leaf (CommonName, Issuer, LifeTime = null)
+        #region (private) Leaf (Profile, CommonName, Issuer, LifeTime = null)
 
         /// <summary>
         /// Create an end entity certificate.
@@ -340,7 +344,8 @@ namespace cloud.charging.open.protocols.opcp
         /// and the identifier is the common name. Nothing else in the certificate carries it, which
         /// is why validating one means comparing the common name against what was asked for.
         /// </summary>
-        private IssuedCertificate Leaf(String             CommonName,
+        private IssuedCertificate Leaf(V2GLeafProfile     Profile,
+                                       String             CommonName,
                                        IssuedCertificate  Issuer,
                                        TimeSpan?          LifeTime     = null)
         {
@@ -348,14 +353,11 @@ namespace cloud.charging.open.protocols.opcp
             var keyPair = NewKeyPair();
 
             return new IssuedCertificate(
-                       PnCCertificate.From(
-                           PKIFactory.SignClientCertificate(
-                               CommonName,
-                               keyPair.Public,
-                               Issuer.PrivateKey,
-                               Issuer.Certificate.BouncyCastleCertificate,
-                               LifeTime ?? DefaultLeafLifetime
-                           )
+                       Profile.Issue(
+                           CommonName,
+                           keyPair.Public,
+                           Issuer,
+                           LifeTime ?? DefaultLeafLifetime
                        ),
                        keyPair,
                        Issuer

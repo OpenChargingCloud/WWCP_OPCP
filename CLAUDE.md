@@ -47,13 +47,15 @@ two projects compile clean, and `WWCP_OPCP_Tests` builds with `TreatWarningsAsEr
   Anything touching the network outside loopback gets `[Category("LiveHubject")]`.
 - **No new NuGet dependencies.** BouncyCastle 2.7.0 (already Hermod's) covers what .NET lacks:
   PKCS#10 creation, PKCS#7/CMS, OCSP, Ed448. Everything else is BCL or Hermod/Styx.
-- **Reuse Hermod's PKI** (`libs/Hermod/Hermod/PKI/PKIFactory.cs`): key generation, CA issuance, CSR
-  *signing*, chain validation, PEM export. It cannot create CSRs, speak PKCS#7 or OCSP — those are
-  ours to write, in `WWCP_OPCP/PKI/`. Its `SubjectName` parameter is a bare common name, not a
-  distinguished name: the factory builds `CN={SubjectName}` itself. It takes a *lifetime*, never a
-  validity window, clamps a certificate to its issuer's `NotAfter`, and shifts both boundaries back
-  by the local UTC offset (it converts an already-UTC `Timestamp.Now` as if it were local). Assert
-  validity dates to the day, not to the second.
+- **Reuse Hermod's PKI** (`libs/Hermod/Hermod/PKI/PKIFactory.cs`): key generation, CA issuance, chain
+  validation, PEM export. It does not speak PKCS#7 or OCSP — those are ours, in `WWCP_OPCP/PKI/`. It
+  takes a *lifetime*, never a validity window, clamps a certificate to its issuer's `NotAfter`, and
+  starts the validity five minutes in the past.
+- **Leaf certificates come from `V2GLeafProfile`**, not from Hermod's `SignClientCertificate`. Theirs
+  have only a common name, and pasted into a distinguished name as text, so that a comma in it starts
+  another attribute. Ours say what they are for (`DC=CPS`, `serverAuth`, …), which other parts check.
+- **Cryptography that has to interoperate gets vectors from other software.** A round trip through
+  our own code proves nothing: the contract key wrapping passed one and was wrong.
 
 ## Hermod HTTP, as it actually behaves
 

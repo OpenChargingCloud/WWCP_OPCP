@@ -233,6 +233,40 @@ namespace cloud.charging.open.protocols.opcp
 
             => Validate(Leaf, SubCAs, TrustedRoots, Timestamp, EMAId.ToString(), RevocationChecker);
 
+        /// <summary>
+        /// Validate the certificate contract data was signed with. It has to be the certificate of
+        /// a certificate provisioning service, and says so in its domain component.
+        /// </summary>
+        /// <param name="Leaf">The signing certificate.</param>
+        /// <param name="SubCAs">The intermediate certificates.</param>
+        /// <param name="TrustedRoots">The V2G roots.</param>
+        /// <param name="Timestamp">The moment to validate at, or now.</param>
+        /// <param name="RevocationChecker">An optional check of whether a certificate has been revoked.</param>
+        /// <remarks>
+        /// Chaining to a V2G root is not enough. Every charging station does, and so does every
+        /// contract of an operator without a PKI of its own.
+        /// </remarks>
+        public static ChainValidationResult ValidateContractDataSigner(PnCCertificate                 Leaf,
+                                                                       IEnumerable<PnCCertificate>    SubCAs,
+                                                                       IEnumerable<PnCCertificate>    TrustedRoots,
+                                                                       DateTimeOffset?                Timestamp           = null,
+                                                                       Func<PnCCertificate, Boolean>? RevocationChecker   = null)
+
+            => MaySignContractData(Leaf)
+                   ? Validate(Leaf, SubCAs, TrustedRoots, Timestamp, null, RevocationChecker)
+                   : ChainValidationResult.Invalid(
+                         $"'{Leaf.CommonName}' is not a certificate provisioning service: its subject has no domain component '{V2GLeafProfile.CertificateProvisioningService}'!"
+                     );
+
+        /// <summary>
+        /// Whether a certificate says that it belongs to a certificate provisioning service.
+        /// </summary>
+        /// <param name="Certificate">A certificate.</param>
+        public static Boolean MaySignContractData(PnCCertificate Certificate)
+
+            => Certificate.DomainComponents.Contains(V2GLeafProfile.CertificateProvisioningService,
+                                                     StringComparer.OrdinalIgnoreCase);
+
         #endregion
 
         #region (private, static) MayStandAbove(Path, Authority)

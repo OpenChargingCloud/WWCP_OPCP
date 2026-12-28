@@ -296,7 +296,9 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         /// <param name="EMAId">The contract.</param>
         /// <param name="PCID">The vehicle.</param>
-        /// <param name="SessionId">An optional ISO 15118 session identification to embed.</param>
+        /// <param name="SessionId">An optional ISO 15118 session identification to embed, in hexadecimal.</param>
+        /// <param name="XSDMsgDefNamespace">An optional ISO 15118 generation the response has to be for.</param>
+        /// <param name="CpsV2GRootCertificateFingerprint">An optional V2G root the contract has to be signed under.</param>
         /// <param name="EventTrackingId">An optional event tracking identification.</param>
         /// <param name="CancellationToken">An optional token to cancel this request.</param>
         /// <remarks>
@@ -304,25 +306,39 @@ namespace cloud.charging.open.protocols.opcp
         /// [V2G2-894] applied - the manufacturer has to make them itself before handing this to a
         /// car, including whether the contract certificate is still valid and unrevoked.
         /// </remarks>
-        public Task<OPCPResponse<InstalledContract>> ProvideSignedContractData(EMA_Id              EMAId,
-                                                                               PCID                PCID,
-                                                                               String?             SessionId           = null,
-                                                                               EventTracking_Id?   EventTrackingId     = null,
-                                                                               CancellationToken   CancellationToken   = default)
+        public Task<OPCPResponse<InstalledContract>> ProvideSignedContractData(EMA_Id                EMAId,
+                                                                               PCID                  PCID,
+                                                                               String?               SessionId                          = null,
+                                                                               XSD_MsgDefNamespace?  XSDMsgDefNamespace                 = null,
+                                                                               String?               CpsV2GRootCertificateFingerprint   = null,
+                                                                               EventTracking_Id?     EventTrackingId                    = null,
+                                                                               CancellationToken     CancellationToken                  = default)
+        {
 
-            => Query<InstalledContract>(
-                   HTTPMethod.GET,
-                   PathOf($"{URLPrefix}/provideSignedContractData/{EMAId}/{PCID}"),
-                   (JObject json, out InstalledContract? data, out String? errorResponse) => {
-                       errorResponse = null;
-                       return TryReadInstalled(json, true, out data);
-                   },
-                   QueryString: SessionId.IsNotNullOrEmpty()
-                                    ? QueryString.Empty.Add("sessionID", SessionId!)
-                                    : null,
-                   EventTrackingId:    EventTrackingId,
-                   CancellationToken:  CancellationToken
-               );
+            var queryString = QueryString.Empty;
+
+            if (SessionId.IsNotNullOrEmpty())
+                queryString = queryString.Add("sessionID", SessionId!);
+
+            if (XSDMsgDefNamespace.HasValue)
+                queryString = queryString.Add("xsdMsgDefNamespace", XSDMsgDefNamespace.Value.ToString());
+
+            if (CpsV2GRootCertificateFingerprint.IsNotNullOrEmpty())
+                queryString = queryString.Add("cpsV2GRootCertificateFingerprint", CpsV2GRootCertificateFingerprint!);
+
+            return Query<InstalledContract>(
+                       HTTPMethod.GET,
+                       PathOf($"{URLPrefix}/provideSignedContractData/{EMAId}/{PCID}"),
+                       (JObject json, out InstalledContract? data, out String? errorResponse) => {
+                           errorResponse = null;
+                           return TryReadInstalled(json, true, out data);
+                       },
+                       QueryString:        queryString,
+                       EventTrackingId:    EventTrackingId,
+                       CancellationToken:  CancellationToken
+                   );
+
+        }
 
         #endregion
 

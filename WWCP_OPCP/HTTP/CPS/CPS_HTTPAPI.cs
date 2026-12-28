@@ -224,14 +224,11 @@ namespace cloud.charging.open.protocols.opcp
                        return null;
 
                    return new IssuedCertificate(
-                              PnCCertificate.From(
-                                  PKIFactory.SignClientCertificate(
-                                      emaId.ToString(),
-                                      keyPair.Public,
-                                      MobilityOperatorCA.PrivateKey,
-                                      MobilityOperatorCA.Certificate.BouncyCastleCertificate,
-                                      lifeTime
-                                  )
+                              V2GLeafProfile.Contract.Issue(
+                                  emaId.ToString(),
+                                  keyPair.Public,
+                                  MobilityOperatorCA,
+                                  lifeTime
                               ),
                               keyPair,
                               MobilityOperatorCA
@@ -648,8 +645,18 @@ namespace cloud.charging.open.protocols.opcp
 
             #region Wrap the contract's key for this car, and sign the lot
 
-            var wrapped     = ContractKeyCrypto.Wrap(contract.PrivateKey,
+            WrappedContractKey wrapped;
+
+            try
+            {
+                wrapped     = ContractKeyCrypto.Wrap(contract.PrivateKey,
                                                      vehicle.VehicleCertificate);
+            }
+            catch (NotSupportedException e)
+            {
+                // The car speaks another generation of ISO 15118 than this authority issues for.
+                return Refuse(Request, HTTPStatusCode.BadRequest, e.Message);
+            }
 
             var subCAs      = contract.SubCAs.ToArray();
 
@@ -719,6 +726,13 @@ namespace cloud.charging.open.protocols.opcp
         {
 
             var signer = await Signers.Get(Fingerprint);
+
+            // Neither a pool nor a vehicle accepts what any other certificate signs.
+            if (signer is not null && !PnCChainValidator.MaySignContractData(signer.Certificate))
+                return (null,
+                        Refuse(Request,
+                               HTTPStatusCode.InternalServerError,
+                               $"The signing certificate '{signer.Certificate.CommonName}' is not that of a certificate provisioning service!"));
 
             if (signer is not null)
                 return (signer, null);

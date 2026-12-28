@@ -244,13 +244,12 @@ namespace cloud.charging.open.protocols.opcp
 
             #endregion
 
-            var issued = PnCCertificate.From(
-                             PKIFactory.SignClientCertificate(
-                                 csr,
-                                 authority.PrivateKey,
-                                 authority.Certificate.BouncyCastleCertificate,
-                                 LeafLifetime
-                             )
+            // The authority decides what the certificate is for, whatever else the request says.
+            var issued = V2GLeafProfile.For(ca.Type).Issue(
+                             commonName,
+                             csr.GetPublicKey(),
+                             authority,
+                             LeafLifetime
                          );
 
             // The issued certificate first, then the authorities between it and the root - and

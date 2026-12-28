@@ -19,6 +19,7 @@
 
 using System.Diagnostics.CodeAnalysis;
 
+using Org.BouncyCastle.Asn1.X509;
 using Org.BouncyCastle.Crypto;
 
 #endregion
@@ -36,10 +37,63 @@ namespace cloud.charging.open.protocols.opcp
     /// </param>
     /// <param name="PrioritizedEMAIds">The contracts the vehicle would prefer, most preferred first.</param>
     /// <param name="MaximumContractCertificateChains">How many contracts the vehicle can take.</param>
-    public sealed record CertificateInstallationRequest(PCID                 PCID,
-                                                        IEnumerable<String>  RootCertificateIds,
-                                                        IEnumerable<EMA_Id>  PrioritizedEMAIds,
-                                                        Byte                 MaximumContractCertificateChains = 1);
+    /// <param name="SessionId">The session the request was made in, which the response has to repeat.</param>
+    public sealed record CertificateInstallationRequest(PCID                                PCID,
+                                                        IEnumerable<V2GRootCertificateId>   RootCertificateIds,
+                                                        IEnumerable<EMA_Id>                 PrioritizedEMAIds,
+                                                        Byte                                MaximumContractCertificateChains   = 1,
+                                                        Byte[]?                             SessionId                          = null);
+
+
+    /// <summary>
+    /// How a vehicle names a V2G root it trusts: by the name of its issuer and its serial number,
+    /// which is what XMLDSig calls an X509IssuerSerial.
+    /// </summary>
+    /// <param name="IssuerName">The distinguished name of the root's issuer, which for a root is its own.</param>
+    /// <param name="SerialNumber">The serial number, in decimal as XMLDSig writes it.</param>
+    public sealed record V2GRootCertificateId(String  IssuerName,
+                                              String  SerialNumber)
+    {
+
+        /// <summary>
+        /// How a vehicle would name the given root.
+        /// </summary>
+        /// <param name="RootCertificate">A V2G root.</param>
+        public static V2GRootCertificateId From(PnCCertificate RootCertificate)
+
+            => new (RootCertificate.IssuerName,
+                    RootCertificate.BouncyCastleCertificate.SerialNumber.ToString());
+
+        /// <summary>
+        /// Whether this names the given root.
+        /// </summary>
+        /// <param name="RootCertificate">A V2G root.</param>
+        /// <remarks>
+        /// The names are compared as names and not as texts. The same one is written in either
+        /// direction, and with or without spaces, depending on who writes it.
+        /// </remarks>
+        public Boolean Names(PnCCertificate RootCertificate)
+        {
+
+            if (!String.Equals(SerialNumber.Trim().TrimStart('0'),
+                               RootCertificate.BouncyCastleCertificate.SerialNumber.ToString(),
+                               StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            try
+            {
+                return new X509Name(IssuerName).Equivalent(RootCertificate.BouncyCastleCertificate.IssuerDN);
+            }
+            catch
+            {
+                return false;
+            }
+
+        }
+
+    }
 
 
     /// <summary>
@@ -126,9 +180,11 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="SignedContractData">The signed contract data, as the pool stored it.</param>
         /// <param name="Response">The certificate installation response.</param>
         /// <param name="ErrorResponse">Why it could not be produced.</param>
+        /// <param name="SessionId">The ISO 15118 session the response belongs to, when it is known.</param>
         Boolean TryEncodeInstallationResponse(Byte[]                            SignedContractData,
                                               [NotNullWhen(true)]  out Byte[]?  Response,
-                                              [NotNullWhen(false)] out String?  ErrorResponse);
+                                              [NotNullWhen(false)] out String?  ErrorResponse,
+                                              Byte[]?                           SessionId   = null);
 
         /// <summary>
         /// A response saying that nothing could be installed.
@@ -138,7 +194,8 @@ namespace cloud.charging.open.protocols.opcp
         /// ISO 15118 and not HTTP.
         /// </summary>
         /// <param name="Reason">Why nothing could be installed.</param>
-        Byte[] EncodeNegativeResponse(String Reason);
+        /// <param name="SessionId">The ISO 15118 session the response belongs to, when it is known.</param>
+        Byte[] EncodeNegativeResponse(String Reason, Byte[]? SessionId = null);
 
         /// <summary>
         /// Read the contract data out of what the contract provisioning service signed.

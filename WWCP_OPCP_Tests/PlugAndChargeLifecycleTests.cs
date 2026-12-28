@@ -265,7 +265,7 @@ namespace cloud.charging.open.protocols.opcp.Tests
                                    new WrappedContractKey(contractData!.ContractSignatureEncryptedPrivateKey,
                                                           contractData.DHPublicKey),
                                    vehicleKeyPair.Private,
-                                   vehicleChain[0]
+                                   contractData.ContractCertificate
                                );
 
             Assert.Multiple(() => {
@@ -316,7 +316,7 @@ namespace cloud.charging.open.protocols.opcp.Tests
 
                 Assert.That(Heard(WebhookEventType.RootCertificateAdded),            Is.EqualTo(3),  "three anchors");
                 Assert.That(Heard(WebhookEventType.ContractCreated),                 Is.EqualTo(2),  "two contracts");
-                Assert.That(Heard(WebhookEventType.ContractDeliveredToOEM),          Is.EqualTo(2),  "two installations");
+                Assert.That(Heard(WebhookEventType.ContractDeliveredToOEM),          Is.EqualTo(3),  "two installations and one collection");
                 Assert.That(Heard(WebhookEventType.ProvisioningCertificateDeleted),  Is.EqualTo(1),  "one car forgotten");
                 Assert.That(Heard(WebhookEventType.ContractDeleted),                 Is.EqualTo(2),  "and both its contracts with it");
 

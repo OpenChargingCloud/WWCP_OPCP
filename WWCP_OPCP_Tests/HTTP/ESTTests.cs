@@ -19,7 +19,10 @@
 
 using System.Text;
 
+using Org.BouncyCastle.Asn1;
+using Org.BouncyCastle.Asn1.X509;
 using Org.BouncyCastle.Crypto;
+using Org.BouncyCastle.Crypto.Operators;
 using Org.BouncyCastle.Pkcs;
 
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
@@ -528,6 +531,91 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
         {
             for (var i = 0; i < Text.Length; i += Size)
                 yield return Text.Substring(i, Math.Min(Size, Text.Length - i));
+        }
+
+        #endregion
+
+
+        #region The_authority_decides_what_a_certificate_is_for()
+
+        /// <summary>
+        /// A charging station is a server, a car is a client, and a provisioning service is
+        /// neither. The domain component says which is which.
+        /// </summary>
+        [Test]
+        public async Task The_authority_decides_what_a_certificate_is_for()
+        {
+
+            async Task<PnCCertificate> Leaf(EST_HTTPClient Client, CA_Id CA, String CommonName)
+            {
+                var enrolled = await Client.SimpleEnroll(CA, Ask(CommonName).CSR);
+                Assert.That(enrolled.IsSuccess,  Is.True, enrolled.Error?.ToString());
+                return enrolled.Data!.First();
+            }
+
+            var station   = await Leaf(ChargePointOperator(),  cpo, evseId.ToString());
+            var car       = await Leaf(Manufacturer(),         oem, pcid.  ToString());
+            var carTLS    = await Leaf(Manufacturer(),         veh, pcid.  ToString());
+            var contract  = await Leaf(MobilityOperator(),     mo,  emaId. ToString());
+            var signer    = await Leaf(ProvisioningService(),  cps, "CPS Test");
+
+            static IEnumerable<String> UsesOf(PnCCertificate Certificate)
+                => Certificate.BouncyCastleCertificate.GetExtendedKeyUsage()?.Select(oid => oid.Id) ?? [];
+
+            Assert.Multiple(() => {
+
+                Assert.That(station. DomainComponents,  Is.EqualTo(new[] { "CPO" }));
+                Assert.That(car.     DomainComponents,  Is.EqualTo(new[] { "OEM" }));
+                Assert.That(carTLS.  DomainComponents,  Is.EqualTo(new[] { "Vehicle" }));
+                Assert.That(contract.DomainComponents,  Is.EqualTo(new[] { "MO"  }));
+                Assert.That(signer.  DomainComponents,  Is.EqualTo(new[] { "CPS" }));
+
+                Assert.That(UsesOf(station),            Is.EqualTo(new[] { KeyPurposeID.id_kp_serverAuth.Id }));
+                Assert.That(UsesOf(carTLS),             Is.EqualTo(new[] { KeyPurposeID.id_kp_clientAuth.Id }));
+                Assert.That(UsesOf(signer),             Is.Empty);
+
+            });
+
+        }
+
+        #endregion
+
+        #region Nobody_becomes_a_provisioning_service_by_asking_for_it()
+
+        /// <summary>
+        /// The request of a charging station may say DC=CPS, or hide it in the common name. If
+        /// either got into the certificate, that charging station could write contracts.
+        /// </summary>
+        [Test]
+        public async Task Nobody_becomes_a_provisioning_service_by_asking_for_it()
+        {
+
+            var keyPair   = PKIFactory.GenerateECCKeyPair("secp256r1");
+
+            var asking    = new Pkcs10CertificationRequest(
+                                new Asn1SignatureFactory("SHA256withECDSA", keyPair.Private),
+                                new X509Name(new List<DerObjectIdentifier> { X509Name.CN, X509Name.DC },
+                                             new List<String>              { evseId.ToString(), "CPS" }),
+                                keyPair.Public,
+                                null
+                            );
+
+            var enrolled  = await ChargePointOperator().SimpleEnroll(cpo, asking);
+            var hidden    = await ProvisioningService().SimpleEnroll(cps, Ask("Some Service,DC=CPO").CSR);
+
+            Assert.Multiple(() => {
+
+                if (enrolled.IsSuccess)
+                    Assert.That(PnCChainValidator.MaySignContractData(enrolled.Data!.First()),  Is.False);
+
+                Assert.That(enrolled.IsSuccess,                       Is.True, enrolled.Error?.ToString());
+
+                Assert.That(hidden.IsSuccess,                         Is.True, hidden.Error?.ToString());
+                Assert.That(hidden.Data!.First().DomainComponents,    Is.EqualTo(new[] { "CPS" }));
+                Assert.That(hidden.Data!.First().CommonName,          Is.EqualTo("Some Service,DC=CPO"));
+
+            });
+
         }
 
         #endregion

@@ -102,10 +102,16 @@ var pcp     = new PCP_HTTPAPI(server, rcp.Store, AccessTokenValidator: validator
 var ccp     = new CCP_HTTPAPI(server, rcp.Store, AccessTokenValidator: validator);
 
 ccp.AttachTo(pcp);   // a vehicle that loses its certificate loses its contracts
+
+await using var cleaner = new PoolCleaner([ rcp, pcp, ccp ]);
+cleaner.Start();     // removes what has expired or been revoked, once an hour
 ```
 
-The contract pool needs the root pool because it accepts contracts only from a signer that chains to
-an admitted V2G root. The webhook service delivers over HTTPS and to addresses on the internet only;
+The contract pool needs the root pool because it accepts contracts only from a certificate
+provisioning service (`DC=CPS`) that chains to an admitted V2G root. If you also run the authority
+that issues contract certificates, tell the pool how to revoke them, or a deleted contract stays good:
+`RevokeContractCertificate: CCP_HTTPAPI.RevokedAt(responder)`. Pools only notice revoked certificates
+if they are given a `RevocationCheck`. The webhook service delivers over HTTPS and to addresses on the internet only;
 for partners on your own machine, give it a `WebhookDeliveryService(AllowInsecureTargets: true)`.
 
 An `OPCPClientLogger` can be attached to any client. It elides bearer tokens, signing secrets and
@@ -119,6 +125,10 @@ data — travel as opaque base64 on the wire, and this library treats them that 
 that a real EXI and XMLDSig implementation can be plugged into. That implementation exists, as
 [WWCP_ISO15118](https://github.com/OpenChargingCloud/WWCP_ISO15118); it is not a dependency here,
 because nothing in OPCP itself needs to look inside those blobs.
+
+The contract's private key inside them is wrapped as ISO 15118-2 has it for secp256r1, checked against
+values from other software. For secp521r1 (ISO 15118-20) and Ed448 no other implementation was at hand
+to check against; `ContractKeyCrypto` says what is assumed.
 
 Currently not in scope:
  - persistence — the pools keep their state in memory, behind store interfaces

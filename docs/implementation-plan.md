@@ -278,13 +278,18 @@ honor and the **clients** must expose:
 | AKI dual encoding (base64 vs hex-with-colons) | `PnCCertificate` exposes both |
 | `lookupContract`: the roles matrix (`04_authentication.md:40`) opens it to MOs only, `ccp.v1.json` to OEMs and CPOs | open to all three: an MO for its own contracts, an OEM for its own vehicles, a CPO for any |
 | EMAID/PCID path patterns write the groups as `\w`, which admits underscores, while the narrative normalization rule is strictly alphanumeric | the stricter rule wins — an underscore is nothing ISO 15118 can carry |
+| `sessionID`: the error text says "maximum 8 characters", ISO 15118 has a session identification of up to 8 *bytes* | up to 16 hexadecimal digits, in pairs; anything else is refused with the text of the specification |
+| Deleting a contract whose certificate cannot be revoked: "stays in the pool", while deleting its vehicle removes its contracts | a contract deleted by itself stays; with its vehicle it goes, and `OnContractRevocationFailed` says what is left to do |
+| `broadcast` forbids forwarding a request to other ecosystems | nothing here forwards any, so the header is accepted and changes nothing |
 
 ### 5.5 PKI / crypto layer (BouncyCastle where .NET can't)
 Reused from **Hermod `PKI/PKIFactory`** (already BC 2.7.0-based): EC/Ed448 key generation, root/intermediate
 CA creation, **CSR signing**, chain validation (`ChainReport`), BC↔.NET certificate conversion, PEM export.
 
 New in `WWCP_OPCP/PKI/` (all BouncyCastle — .NET has no public API for these):
-* **`CSRBuilder`** — PKCS#10 creation (Hermod can only *sign* CSRs, not create them) with CN rules per CA type.
+* **`CSRBuilder`** — PKCS#10 creation (Hermod could only *sign* CSRs when this was written) with CN rules per CA type.
+* **`V2GLeafProfile`** — issues leaf certificates with the domain component and the key usages of
+  their kind, which Hermod's factory has no way to ask for.
 * **`Pkcs7CertificateContainer`** — certs-only CMS/PKCS#7 encode + decode (`CmsSignedData[Generator]`) for EST.
 * **`OCSPClient` + `OCSPResponder_HTTPAPI`** — RFC 6960 request/response over `Org.BouncyCastle.Ocsp`,
   responder mounted as a Hermod API so the PCP validation pipeline is testable end-to-end (spec: OCSP
@@ -297,8 +302,9 @@ New in `WWCP_OPCP/PKI/` (all BouncyCastle — .NET has no public API for these):
   but standalone.
 * **`ContractKeyCrypto`** — contract key pair generation, ECDH with the OEM provisioning certificate's
   public key, `contractSignatureEncryptedPrivateKey` encrypt/decrypt and `dHpublickey` handling per
-  ISO 15118-2 semantics (AES-128-CBC session key; the 48-byte example in the spec matches), so CPS→CCP→OEM
-  round trips are cryptographically real even without EXI.
+  ISO 15118-2 semantics (AES-128-CBC session key, 48 bytes) for secp256r1 and ISO 15118-20 semantics
+  (AES-256-GCM, 94 bytes) for secp521r1, so CPS→CCP→OEM round trips are cryptographically real even
+  without EXI.
 * **`WebhookSignature`** — HMAC-SHA256 (pure BCL: `HMACSHA256` + constant-time compare).
 * **Chain validation policy** — shell model validity, CN↔identifier match, root membership in RCP store.
 
@@ -485,8 +491,7 @@ Service.**
 * `ContractKeyCrypto` wraps a contract's private key against the vehicle's provisioning certificate
   by ephemeral ECDH, so the key crosses a charging station that cannot read it. **The shape is
   ISO 15118's — ephemeral ECDH, AES-128-CBC, a 16-byte IV in front — and the derivation of the
-  session key from the agreed secret is this library's own.** Nothing in OPCP looks inside these
-  bytes, so nothing here needs ISO's; a real vehicle does, and it arrives with the codec.
+  session key from the agreed secret is this library's own.** *Phase 10 replaced it with ISO's.*
 * **`IContractDataCodec` is the seam.** OPCP moves three ISO 15118 structures it never opens - the
   request a car makes, the response that goes back, and the signed contract data in between.
   `TestContractDataCodec` implements the seam with a container that is cryptographically real
@@ -523,9 +528,7 @@ The Certificate Provisioning Service, the other half of this phase:
   is anchored in a root from the root certificate pool, and the result goes into the contract
   certificate pool - from where that car collects it the next time it plugs in.
 * **The certificate factory takes a lifetime, not a window.** A generated contract certificate
-  therefore expires with the contract but *starts* at issuance rather than at `contractBegins`, and
-  both boundaries are shifted by the local UTC offset because Hermod's factory converts an already
-  UTC timestamp as if it were local. `ContractCertificateIssuerDelegate` is the seam for a
+  therefore expires with the contract but *starts* at issuance rather than at `contractBegins`. `ContractCertificateIssuerDelegate` is the seam for a
   deployment that has to honour an exact window - which is what one signing in an HSM would supply
   anyway; `CPS_HTTPAPI.IssuedBy(ca)` is the default for everyone else.
 * **The service checks the chain it is asked to sign**, against MO and V2G anchors from the root
@@ -667,8 +670,8 @@ The Certificate Provisioning Service, the other half of this phase:
   certificate came with it. `IContractDataCodec.TryReadSigner` now hands that certificate and its
   sub-CAs over, and the pool validates them against the admitted V2G roots - which is why the root
   store is a mandatory constructor argument. The recorded CPS root is the one that was found, not the
-  one the request names. *Still open:* any leaf under a V2G root passes. ISO 15118 marks a provisioning
-  service's certificate with `DC=CPS`, which the test PKI does not issue yet.
+  one the request names. That any leaf under a V2G root passed was
+  left open here and closed in phase 10.
 * **An EMAID belongs to one car, and the store is what enforces it**, atomically. Checking first and
   writing afterwards was a race, and one of the two callers did not check at all.
 * **An endpoint without a scope hears about trust anchors and nothing else.** Empty used to mean
@@ -682,6 +685,37 @@ The Certificate Provisioning Service, the other half of this phase:
 * **OCSP answers have to be recent and made for the question**: a nonce, and the validity period for
   responders that send none. Responders an authority delegated to are accepted, which real PKIs need -
   if that authority issued their certificate, and issued it for signing OCSP answers.
+
+**Phase 10 — done: what the same review found not to work.**
+
+* **Only a provisioning service signs contracts.** The pool and the CPS itself ask for `DC=CPS` in the
+  signing certificate. Below the V2G root there are also all the charging stations, and the contracts
+  of every operator without a PKI of its own.
+* **`V2GLeafProfile` issues the leaves**, in the test PKI, the enrollment service and the CPS alike.
+  Charging stations are TLS servers and used to get client certificates. The authority decides what a
+  certificate is for; a request that asks for `DC=CPS`, or hides one in its common name, gets the
+  domain component of the authority it asked.
+* **`ContractKeyCrypto` follows ISO 15118 now.** What it did before only this library could read: a
+  key derivation of its own, padding that made 64 bytes out of 48, and one key in 256 a byte short.
+  The -2 parameters are those of RISE-V2G and Josev. The vectors in `contract-key-wrapping.json` were
+  calculated with other software, because wrapping and unwrapping with the same code agree whatever
+  they do. *Not confirmed by anybody else:* the -20 key derivation, and all of Ed448, whose wrapped
+  key is one byte longer than the field ISO 15118-20 has for it.
+* **CBC authenticates nothing**, so `Unwrap` takes the contract certificate and compares. The wrong
+  car gets an exception and not 32 bytes of nonsense.
+* **A car gets only what it can verify.** It names the V2G roots it trusts, as issuer and serial
+  number, and contracts signed under others are not offered to it. `provideSignedContractData` honours
+  `cpsV2GRootCertificateFingerprint` and `xsdMsgDefNamespace`. *Still open:* the pool keeps one
+  signature for each contract, so a contract signed under two roots is only known under the last.
+* **A session gets its identification back**, in answers and in refusals.
+* **A contract a manufacturer collects counts as delivered** and raises
+  `mo.contract.delivered.to.oem`, as one a car collects does.
+* **Deleting a contract revokes its certificate first**, unless `X-Skip-Revocation` says otherwise.
+  `CCP_HTTPAPI.RevokedAt(...)` connects the pool to the responders of the authorities operated here; a
+  pool that is not given a way to revoke does not revoke.
+* **`PoolCleaner` removes what is over**: roots, vehicles and contracts that have expired, and vehicles
+  and contracts that have been revoked. A status nobody can establish is not a verdict. Between two
+  runs the pool neither accepts nor hands out an expired contract.
 
 ## 9. Decisions taken (overridable)
 

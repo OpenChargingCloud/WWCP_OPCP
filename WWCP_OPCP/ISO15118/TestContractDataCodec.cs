@@ -73,16 +73,22 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="RootCertificateIds">The V2G roots it trusts.</param>
         /// <param name="PrioritizedEMAIds">The contracts it would prefer.</param>
         /// <param name="MaximumContractCertificateChains">How many contracts it can take.</param>
-        public static Byte[] EncodeInstallationRequest(PCID                  PCID,
-                                                       IEnumerable<String>?  RootCertificateIds                 = null,
-                                                       IEnumerable<EMA_Id>?  PrioritizedEMAIds                  = null,
-                                                       Byte                  MaximumContractCertificateChains   = 1)
+        /// <param name="SessionId">The ISO 15118 session it asks in.</param>
+        public static Byte[] EncodeInstallationRequest(PCID                                PCID,
+                                                       IEnumerable<V2GRootCertificateId>?  RootCertificateIds                 = null,
+                                                       IEnumerable<EMA_Id>?                PrioritizedEMAIds                  = null,
+                                                       Byte                                MaximumContractCertificateChains   = 1,
+                                                       Byte[]?                             SessionId                          = null)
 
             => Encoding.UTF8.GetBytes(
-                   new JObject(
+                   JSONObject.Create(
+                       SessionIdProperty(SessionId),
                        new JProperty("_format",                           FormatMarker),
                        new JProperty("pcid",                              PCID.ToString()),
-                       new JProperty("rootCertificateIds",                new JArray(RootCertificateIds ?? [])),
+                       new JProperty("rootCertificateIds",                new JArray((RootCertificateIds ?? []).Select(root => new JObject(
+                                                                                                                        new JProperty("issuerName",    root.IssuerName),
+                                                                                                                        new JProperty("serialNumber",  root.SerialNumber)
+                                                                                                                    )))),
                        new JProperty("prioritizedEMAIds",                 new JArray((PrioritizedEMAIds ?? []).Select(emaId => emaId.ToString()))),
                        new JProperty("maximumContractCertificateChains",  MaximumContractCertificateChains)
                    ).ToString(Formatting.None)
@@ -123,15 +129,19 @@ namespace cloud.charging.open.protocols.opcp
                 Decoded = new CertificateInstallationRequest(
                               pcid.Value,
                               (json["rootCertificateIds"] as JArray)?.
-                                  Select(token => token.Value<String>() ?? "").
-                                  Where (text  => text.IsNotNullOrEmpty()).
+                                  OfType<JObject>().
+                                  Select(root => new V2GRootCertificateId(root.Value<String>("issuerName")   ?? "",
+                                                                          root.Value<String>("serialNumber") ?? "")).
                                   ToArray() ?? [],
                               (json["prioritizedEMAIds"] as JArray)?.
                                   Select(token => EMA_Id.TryParse(token.Value<String>() ?? "")).
                                   Where (emaId => emaId.HasValue).
                                   Select(emaId => emaId!.Value).
                                   ToArray() ?? [],
-                              (Byte) (json.Value<Int32?>("maximumContractCertificateChains") ?? 1)
+                              (Byte) (json.Value<Int32?>("maximumContractCertificateChains") ?? 1),
+                              json.Value<String>("sessionID") is { } sessionId
+                                  ? Convert.FromHexString(sessionId)
+                                  : null
                           );
 
                 return true;
@@ -255,7 +265,7 @@ namespace cloud.charging.open.protocols.opcp
                 var canonical  = Convert.FromBase64String(json.Value<String>("payload")   ?? "");
                 var signature  = Convert.FromBase64String(json.Value<String>("signature") ?? "");
 
-                var verifier   = SignerUtilities.GetSigner(certificate.BouncyCastleCertificate.SigAlgName);
+                var verifier   = SignerUtilities.GetSigner(OCSPResponder.SignatureAlgorithmNameOf(certificate.BouncyCastleCertificate.GetPublicKey()));
                 verifier.Init(false, certificate.BouncyCastleCertificate.GetPublicKey());
                 verifier.BlockUpdate(canonical, 0, canonical.Length);
 
@@ -376,9 +386,11 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="SignedContractData">The signed contract data.</param>
         /// <param name="Response">The certificate installation response.</param>
         /// <param name="ErrorResponse">Why it could not be produced.</param>
+        /// <param name="SessionId">The ISO 15118 session the response belongs to.</param>
         public Boolean TryEncodeInstallationResponse(Byte[]                            SignedContractData,
                                                      [NotNullWhen(true)]  out Byte[]?  Response,
-                                                     [NotNullWhen(false)] out String?  ErrorResponse)
+                                                     [NotNullWhen(false)] out String?  ErrorResponse,
+                                                     Byte[]?                           SessionId   = null)
         {
 
             Response = null;
@@ -389,7 +401,8 @@ namespace cloud.charging.open.protocols.opcp
                 return false;
 
             Response = Encoding.UTF8.GetBytes(
-                           new JObject(
+                           JSONObject.Create(
+                               SessionIdProperty(SessionId),
                                new JProperty("_format",             FormatMarker),
                                new JProperty("responseCode",        "OK"),
                                new JProperty("signedContractData",  Convert.ToBase64String(SignedContractData))
@@ -402,21 +415,35 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region EncodeNegativeResponse(Reason)
+        #region EncodeNegativeResponse(Reason, SessionId = null)
 
         /// <summary>
         /// A response saying that nothing could be installed.
         /// </summary>
         /// <param name="Reason">Why nothing could be installed.</param>
-        public Byte[] EncodeNegativeResponse(String Reason)
+        /// <param name="SessionId">The ISO 15118 session the response belongs to.</param>
+        public Byte[] EncodeNegativeResponse(String   Reason,
+                                             Byte[]?  SessionId   = null)
 
             => Encoding.UTF8.GetBytes(
-                   new JObject(
+                   JSONObject.Create(
+                       SessionIdProperty(SessionId),
                        new JProperty("_format",       FormatMarker),
                        new JProperty("responseCode",  "FAILED"),
                        new JProperty("reason",        Reason)
                    ).ToString(Formatting.None)
                );
+
+        #endregion
+
+
+        #region (private, static) SessionIdProperty(SessionId)
+
+        private static JProperty? SessionIdProperty(Byte[]? SessionId)
+
+            => SessionId is not null
+                   ? new JProperty("sessionID", Convert.ToHexString(SessionId))
+                   : null;
 
         #endregion
 

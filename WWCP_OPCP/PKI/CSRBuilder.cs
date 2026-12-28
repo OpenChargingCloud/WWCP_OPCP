@@ -42,8 +42,8 @@ namespace cloud.charging.open.protocols.opcp
     /// by signing itself with it.
     /// </summary>
     /// <remarks>
-    /// Hermod can sign a certificate signing request but not create one, so this is written here
-    /// against BouncyCastle. The common name is the whole of the interesting content: in
+    /// Written here against BouncyCastle, from when Hermod could sign a certificate signing request
+    /// but not create one. The common name is the whole of the interesting content: in
     /// ISO 15118 it is the identifier - a PCID, an EMAID, an EVSEID - and the certification
     /// authority refuses a request whose common name is not the identifier it was asked to certify.
     /// </remarks>

@@ -45,7 +45,8 @@ namespace cloud.charging.open.protocols.opcp
     /// A manufacturer may publish and depublish only its own vehicles, which is decided by the
     /// World Manufacturer Identifier the PCID begins with.
     /// </summary>
-    public class PCP_HTTPAPI : AOPCPHTTPAPI
+    public class PCP_HTTPAPI : AOPCPHTTPAPI,
+                               ICleanablePool
     {
 
         #region Data
@@ -133,6 +134,79 @@ namespace cloud.charging.open.protocols.opcp
             this.RevocationCheck   = RevocationCheck;
 
             RegisterURLTemplates();
+
+        }
+
+        #endregion
+
+
+        #region CleanUp(Timestamp = null, CancellationToken = default)
+
+        /// <summary>
+        /// Remove the vehicles whose certificates have expired or been revoked. Their contracts go
+        /// with them, just as when a manufacturer depublishes one.
+        /// </summary>
+        /// <param name="Timestamp">The moment to judge by, or now.</param>
+        /// <param name="CancellationToken">An optional token to cancel the cleaning.</param>
+        /// <returns>How many vehicles were removed.</returns>
+        /// <remarks>
+        /// Only the vehicle's own certificate is looked at. An authority that expires or is
+        /// revoked concerns every car of a manufacturer at once, and the specification wants
+        /// people to decide about that. A certificate whose status cannot be established stays.
+        /// </remarks>
+        public async Task<UInt32> CleanUp(DateTimeOffset?    Timestamp           = null,
+                                          CancellationToken  CancellationToken   = default)
+        {
+
+            var timestamp  = Timestamp ?? DateTimeOffset.UtcNow;
+            var count      = 0U;
+
+            foreach (var pcid in await Store.GetAll())
+            {
+
+                CancellationToken.ThrowIfCancellationRequested();
+
+                var certificate = await Store.Get(pcid);
+
+                if (certificate is null)
+                    continue;
+
+                if (certificate.VehicleCertificate.NotAfter >= timestamp &&
+                    !await IsRevoked(certificate, CancellationToken))
+                {
+                    continue;
+                }
+
+                // Only what was looked at: the vehicle may have been republished since.
+                var removed = await Store.Remove(pcid, certificate);
+
+                if (removed is null)
+                    continue;
+
+                count++;
+
+                if (OnProvisioningCertificateDeleted is not null)
+                    await OnProvisioningCertificateDeleted.Invoke(pcid, removed);
+
+            }
+
+            return count;
+
+        }
+
+        private async Task<Boolean> IsRevoked(ProvisioningCertificate  Certificate,
+                                              CancellationToken        CancellationToken)
+        {
+
+            if (RevocationCheck is null)
+                return false;
+
+            var issuer = Certificate.SubCAs.FirstOrDefault(
+                             subCA => PnCChainValidator.IsIssuedBy(Certificate.VehicleCertificate, subCA)
+                         );
+
+            return issuer is not null &&
+                   (await RevocationCheck(Certificate.VehicleCertificate, issuer, CancellationToken)).IsRevoked;
 
         }
 

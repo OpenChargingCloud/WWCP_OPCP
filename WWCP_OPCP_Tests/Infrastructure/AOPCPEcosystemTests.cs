@@ -63,6 +63,9 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
         /// <summary>Answers for the certificates the vehicle manufacturers' issuing CA signed.</summary>
         protected OCSPResponder    oemResponder  = null!;
 
+        /// <summary>Answers for the contract certificates the V2G PKI's mobility operator CA signed.</summary>
+        protected OCSPResponder    moResponder   = null!;
+
         /// <summary>Where each issuing authority's responder answers, by that authority's fingerprint.</summary>
         private readonly Dictionary<String, URL> responderURLs = [];
 
@@ -130,6 +133,10 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
                               MountResponder("oem-sub1", pki.OEMSubCA1);
                               MountResponder("oem-root", pki.OEMRoot);
 
+            // The operator authority below the V2G root is run here as well. One an operator
+            // brings along is not, and nothing here can revoke what that one issued.
+            moResponder     = MountResponder("mo-sub2",  pki.V2GMOSubCA2);
+
             ocspURL         = responderURLs[pki.OEMSubCA2.Certificate.SHA256Fingerprint];
 
             pcpAPI          = new PCP_HTTPAPI(
@@ -142,7 +149,9 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
             ccpAPI          = new CCP_HTTPAPI(
                                   httpServer,
                                   rcpAPI.Store,
-                                  AccessTokenValidator: tokenIssuer
+                                  AccessTokenValidator:       tokenIssuer,
+                                  RevokeContractCertificate:  CCP_HTTPAPI.RevokedAt(moResponder),
+                                  RevocationCheck:            CheckRevocation
                               );
 
             // The contract pool follows what happens to vehicles: a car whose provisioning
@@ -297,12 +306,14 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
         /// <param name="EMAId">The contract.</param>
         /// <param name="Vehicle">The vehicle's own certificate and key.</param>
         /// <param name="OwnPKI">Whether the operator brings its own PKI.</param>
+        /// <param name="LifeTime">How long the contract certificate is valid.</param>
         protected SignedContractData NewContract(EMA_Id             EMAId,
                                                  IssuedCertificate  Vehicle,
-                                                 Boolean            OwnPKI   = false)
+                                                 Boolean            OwnPKI     = false,
+                                                 TimeSpan?          LifeTime   = null)
         {
 
-            var contract  = pki.IssueContractCertificate(EMAId, OwnPKI);
+            var contract  = pki.IssueContractCertificate(EMAId, OwnPKI, LifeTime);
 
             var wrapped   = ContractKeyCrypto.Wrap(contract.PrivateKey,
                                                    Vehicle.Certificate);
@@ -332,7 +343,8 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
                                     cpsSigner.SubCAs
                                 ),
                                 XSD_MsgDefNamespace.ISO15118_2,
-                                CpsV2GRootCertificateFingerprint: pki.V2GRoot.Certificate.SHA256Fingerprint
+                                ContractCertificate:               contract.Certificate,
+                                CpsV2GRootCertificateFingerprint:  pki.V2GRoot.Certificate.SHA256Fingerprint
                             );
 
             contractsIssued.Add(EMAId);

@@ -104,6 +104,14 @@ namespace cloud.charging.open.protocols.opcp
         public String?         Organization              { get; }
 
         /// <summary>
+        /// The domain components of the subject.
+        ///
+        /// ISO 15118 uses them to say what kind of thing a certificate is for: "CPS" is what
+        /// entitles its holder to sign contract data.
+        /// </summary>
+        public IEnumerable<String>  DomainComponents     { get; }
+
+        /// <summary>
         /// The distinguished name of the issuer.
         /// </summary>
         public String          IssuerName                { get; }
@@ -192,6 +200,7 @@ namespace cloud.charging.open.protocols.opcp
             this.SubjectName             = ToDistinguishedName(Certificate.SubjectDN);
             this.IssuerName              = ToDistinguishedName(Certificate.IssuerDN);
             this.Organization            = GetAttribute(Certificate.SubjectDN, X509Name.O);
+            this.DomainComponents        = [.. Certificate.SubjectDN.GetValueList(X509Name.DC)];
             this.SignatureAlgorithm      = ParseSignatureAlgorithm(Certificate);
             this.CommonName              = PKIFactory.GetCommonName(Certificate.SubjectDN);
             this.SerialNumber            = Certificate.SerialNumber.ToString(16).ToLowerInvariant();

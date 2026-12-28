@@ -1,0 +1,27 @@
+{
+  "_source": "generated",
+  "_note": "A contract's private key wrapped for one vehicle on each of the three curves, calculated with Python's 'cryptography' 51.0.1 and not with this library. Every contract key begins with a zero byte or is an Ed448 seed. All keys are throwaway test keys.",
+  "vectors": [
+    {
+      "curve": "secp256r1",
+      "vehiclePrivateKey": "379be483f08e9e435ce1a0685f2d8362988220fa0d63c7f8d765a478a0c13887",
+      "contractPrivateKey": "0071101637b08264db5102fce89d9090b2233bb57c56226b2813e7f18195ad75",
+      "dhPublicKey": "04ad0fb52e88bdea3b2963bd3bf890028ec26fa16ae14e3d17adb74ab2baa499211693ea77f0b5930bbf314a677b10ae34e122da48f5f23f327404260343001912",
+      "encryptedPrivateKey": "a56871c7ca68e390c036ae43ef52c7ca781976688d9efc626c54a686c80c6175c0cda0a5b9923f5b866511878ab62479"
+    },
+    {
+      "curve": "secp521r1",
+      "vehiclePrivateKey": "006f37c907e11d3c86b9c340d0be5b06c5310441f41ac78ff1aecb48f14182710f78f13abbf16bf1e46ad6161fda91596db19da798e8a549cf611b6c75ad7e18d039",
+      "contractPrivateKey": "000071101637b08264db5102fce89d9090b2233bb57c56226b2813e7f18195ad75960cd2d06f3a6418099bce56c6158e6f2b4a5e37a52e781a2edd2d11d848f3f73d",
+      "dhPublicKey": "04018b262eeae4ff1d81484b2bb1f257409e5c8000905c0d31a005b3cdd340b9efea34026cd7d1e272b11a70bdc601cb48ff6046f540bc542ac66fc6287cb854a260380026b6f5ed45d960a2350192445c790bfc53235c7e6b03a0c36368ac489a5ad01b848d277d13f71637784ba7e996fe286e2a9d650f7de5e159e058d67fab205a9b93",
+      "encryptedPrivateKey": "a56871c7ca68e390c036ae4316349bc370046448e8793cb0f310d89bb0dcf482a484af06743dcea65fe42e3b2412e11d3b2709188f587f8c865ea818b695b8a230d546947b9ae5611376f854e230425242df53a5c51d41bd1d932675192b"
+    },
+    {
+      "curve": "ed448",
+      "vehiclePrivateKey": "6f37c907e11d3c86b9c340d0be5b06c5310441f41ac78ff1aecb48f14182710f78f13abbf16bf1e46ad6161fda91596db19da798e8a549cf61",
+      "contractPrivateKey": "71101637b08264db5102fce89d9090b2233bb57c56226b2813e7f18195ad75960cd2d06f3a6418099bce56c6158e6f2b4a5e37a52e781a2edd",
+      "dhPublicKey": "f4cb6205115ca124de126ae43aa0765858fb8c5303dcc30424d673909567140fd864b9e01d2298db7b2cd49083e2990a9a379544d7bdf4f4",
+      "encryptedPrivateKey": "a56871c7ca68e390c036ae43e8555b5b7bdf3f866fae653ede513bdb821e1897c05703362444d49c207fbaee1ef951df5c192818e16abe77aba35b526809d5a2b0e9ae2e3155cfd768752dbc7be07542d988d27a42"
+    }
+  ]
+}

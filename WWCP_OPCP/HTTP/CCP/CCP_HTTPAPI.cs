@@ -28,13 +28,50 @@ namespace cloud.charging.open.protocols.opcp
 {
 
     /// <summary>
+    /// What became of the attempt to revoke a contract certificate.
+    /// </summary>
+    public enum ContractRevocationStatus
+    {
+
+        /// <summary>The certificate is revoked.</summary>
+        Revoked,
+
+        /// <summary>Its issuer is not operated here, so its operator has to revoke it.</summary>
+        NotIssuedHere,
+
+        /// <summary>It should have been revoked and was not.</summary>
+        Failed
+
+    }
+
+    /// <summary>
+    /// What became of the attempt to revoke a contract certificate.
+    /// </summary>
+    /// <param name="Status">What became of it.</param>
+    /// <param name="Reason">Why it failed, when it did.</param>
+    public sealed record ContractRevocationResult(ContractRevocationStatus  Status,
+                                                  String?                   Reason   = null);
+
+    /// <summary>
+    /// Have a contract certificate revoked by the authority that issued it.
+    /// </summary>
+    /// <param name="ContractCertificate">The contract certificate.</param>
+    /// <param name="Reason">Why it is revoked.</param>
+    /// <param name="CancellationToken">A token to cancel the request.</param>
+    public delegate Task<ContractRevocationResult> ContractRevocationDelegate(PnCCertificate     ContractCertificate,
+                                                                              RevocationReason   Reason,
+                                                                              CancellationToken  CancellationToken);
+
+
+    /// <summary>
     /// A Contract Certificate Pool: the contracts waiting for the cars they belong to to plug in.
     ///
     /// A charge point operator asks it what to install when a vehicle presents itself, a contract
     /// provisioning service fills it, a mobility operator deletes from it, and a vehicle
     /// manufacturer reads what its cars have.
     /// </summary>
-    public class CCP_HTTPAPI : AOPCPHTTPAPI
+    public class CCP_HTTPAPI : AOPCPHTTPAPI,
+                               ICleanablePool
     {
 
         #region Data
@@ -63,6 +100,22 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         public IContractDataCodec     Codec               { get; }
 
+        /// <summary>
+        /// How the certificate of a deleted contract is revoked.
+        /// </summary>
+        /// <remarks>
+        /// Without it nothing is revoked, which is right for a pool whose operator runs no mobility
+        /// operator authority, and a hole for one that does: the certificate would go on being
+        /// good after its contract is gone. <see cref="RevokedAt"/> makes one.
+        /// </remarks>
+        public ContractRevocationDelegate?  RevokeContractCertificate    { get; }
+
+        /// <summary>
+        /// How <see cref="CleanUp"/> finds out that a contract certificate has been revoked.
+        /// Without it, only expired contracts are cleaned away.
+        /// </summary>
+        public RevocationCheckDelegate?     RevocationCheck              { get; }
+
         #endregion
 
         #region Events
@@ -90,6 +143,12 @@ namespace cloud.charging.open.protocols.opcp
         public event Func<SignedContractData, Task>?           OnContractRemoved;
 
         /// <summary>
+        /// A contract is gone from the pool because its vehicle is, but its certificate could not
+        /// be revoked. Somebody has to see to that.
+        /// </summary>
+        public event Func<SignedContractData, String, Task>?   OnContractRevocationFailed;
+
+        /// <summary>
         /// A contract actually reached a car - installed through a charging station, or collected
         /// by a manufacturer's backend. The end of the whole story, and the one event that says
         /// the contract is in use rather than merely on file.
@@ -111,13 +170,17 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="Codec">An optional ISO 15118 codec, otherwise the test one.</param>
         /// <param name="Store">An optional store, otherwise an in-memory one.</param>
         /// <param name="AccessTokenValidator">An optional validator of access tokens.</param>
+        /// <param name="RevokeContractCertificate">How the certificate of a deleted contract is revoked.</param>
+        /// <param name="RevocationCheck">How to find out that a contract certificate has been revoked.</param>
         /// <param name="RootPath">An optional path prefix.</param>
-        public CCP_HTTPAPI(HTTPServer              HTTPServer,
-                           IRootCertificateStore   RootCertificates,
-                           IContractDataCodec?     Codec                  = null,
-                           IContractDataStore?     Store                  = null,
-                           IAccessTokenValidator?  AccessTokenValidator   = null,
-                           HTTPPath?               RootPath               = null)
+        public CCP_HTTPAPI(HTTPServer                   HTTPServer,
+                           IRootCertificateStore        RootCertificates,
+                           IContractDataCodec?          Codec                       = null,
+                           IContractDataStore?          Store                       = null,
+                           IAccessTokenValidator?       AccessTokenValidator        = null,
+                           ContractRevocationDelegate?  RevokeContractCertificate   = null,
+                           RevocationCheckDelegate?     RevocationCheck             = null,
+                           HTTPPath?                    RootPath                    = null)
 
             : base(HTTPServer,
                    AccessTokenValidator,
@@ -126,11 +189,168 @@ namespace cloud.charging.open.protocols.opcp
 
         {
 
-            this.RootCertificates  = RootCertificates ?? throw new ArgumentNullException(nameof(RootCertificates));
-            this.Store             = Store            ?? new InMemoryContractDataStore();
-            this.Codec             = Codec            ?? new TestContractDataCodec();
+            this.RootCertificates           = RootCertificates ?? throw new ArgumentNullException(nameof(RootCertificates));
+            this.Store                      = Store            ?? new InMemoryContractDataStore();
+            this.Codec                      = Codec            ?? new TestContractDataCodec();
+            this.RevokeContractCertificate  = RevokeContractCertificate;
+            this.RevocationCheck            = RevocationCheck;
 
             RegisterURLTemplates();
+
+        }
+
+        #endregion
+
+
+        #region (static) RevokedAt(Responders)
+
+        /// <summary>
+        /// Revoke contract certificates at the responders of the authorities that issue them here.
+        /// </summary>
+        /// <param name="Responders">A responder for each authority whose certificates are to be revoked.</param>
+        public static ContractRevocationDelegate RevokedAt(params OCSPResponder[] Responders)
+
+            => (contractCertificate, reason, cancellationToken) => {
+
+                   var responder = Responders.FirstOrDefault(
+                                       responder => PnCChainValidator.IsIssuedBy(contractCertificate, responder.IssuerCertificate)
+                                   );
+
+                   if (responder is null)
+                       return Task.FromResult(new ContractRevocationResult(ContractRevocationStatus.NotIssuedHere));
+
+                   responder.Revoke(contractCertificate, reason);
+
+                   return Task.FromResult(new ContractRevocationResult(ContractRevocationStatus.Revoked));
+
+               };
+
+        #endregion
+
+        #region (private) Revoke(Contract, CancellationToken)
+
+        /// <summary>
+        /// Revoke the certificate of a contract, when its issuer is one operated here.
+        /// </summary>
+        /// <returns>Why it could not be revoked, or null when there is nothing left to do.</returns>
+        private async Task<String?> Revoke(SignedContractData  Contract,
+                                           CancellationToken   CancellationToken)
+        {
+
+            if (RevokeContractCertificate is null || Contract.ContractCertificate is null)
+                return null;
+
+            try
+            {
+
+                var result = await RevokeContractCertificate(
+                                       Contract.ContractCertificate,
+                                       RevocationReason.CessationOfOperation,
+                                       CancellationToken
+                                   );
+
+                return result.Status == ContractRevocationStatus.Failed
+                           ? result.Reason ?? "The issuing authority gave no reason."
+                           : null;
+
+            }
+            catch (Exception e)
+            {
+                return e.Message;
+            }
+
+        }
+
+        #endregion
+
+        #region CleanUp(Timestamp = null, CancellationToken = default)
+
+        /// <summary>
+        /// Remove the contracts whose certificates have expired or been revoked.
+        /// </summary>
+        /// <param name="Timestamp">The moment to judge by, or now.</param>
+        /// <param name="CancellationToken">An optional token to cancel the cleaning.</param>
+        /// <returns>How many contracts were removed.</returns>
+        /// <remarks>
+        /// A contract whose revocation status cannot be established stays: a responder that is
+        /// down for an hour must not empty the pool.
+        /// </remarks>
+        public async Task<UInt32> CleanUp(DateTimeOffset?    Timestamp           = null,
+                                          CancellationToken  CancellationToken   = default)
+        {
+
+            var timestamp  = Timestamp ?? DateTimeOffset.UtcNow;
+            var count      = 0U;
+
+            foreach (var contract in await Store.GetAll())
+            {
+
+                CancellationToken.ThrowIfCancellationRequested();
+
+                if (contract.ContractCertificate is null)
+                    continue;
+
+                if (!HasExpired(contract, timestamp) && !await IsRevoked(contract, CancellationToken))
+                    continue;
+
+                // Only what was looked at: the contract may have been renewed since.
+                var removed = await Store.Remove(contract.EMAId, contract.ContractCertificate);
+
+                if (removed is null)
+                    continue;
+
+                count++;
+
+                await Announce(removed);
+
+            }
+
+            return count;
+
+        }
+
+        private static Boolean HasExpired(SignedContractData  Contract,
+                                          DateTimeOffset      Timestamp)
+
+            => Contract.ContractCertificate is not null &&
+               Contract.ContractCertificate.NotAfter < Timestamp;
+
+        private async Task<Boolean> IsRevoked(SignedContractData  Contract,
+                                              CancellationToken   CancellationToken)
+        {
+
+            if (RevocationCheck is null ||
+                !Codec.TryReadSignedContractData(Contract.SignedContractDataXML, out var contractData, out _))
+            {
+                return false;
+            }
+
+            var issuer = contractData.SubCAs.FirstOrDefault(
+                             subCA => PnCChainValidator.IsIssuedBy(contractData.ContractCertificate, subCA)
+                         );
+
+            return issuer is not null &&
+                   (await RevocationCheck(contractData.ContractCertificate, issuer, CancellationToken)).IsRevoked;
+
+        }
+
+        #endregion
+
+        #region (private) Announce(Removed)
+
+        /// <summary>
+        /// Say that a contract is gone - and that its vehicle has no default any more, when it was
+        /// the default.
+        /// </summary>
+        private async Task Announce(SignedContractData Removed)
+        {
+
+            if (OnContractRemoved is not null)
+                await OnContractRemoved.Invoke(Removed);
+
+            // Deleting the default leaves the vehicle without one, on purpose.
+            if (Removed.IsDefault && OnDefaultContractLost is not null)
+                await OnDefaultContractLost.Invoke(Removed.PCID, Removed.EMAId);
 
         }
 
@@ -167,13 +387,26 @@ namespace cloud.charging.open.protocols.opcp
         /// Each one is announced individually rather than the cascade being announced as a whole:
         /// a mobility operator that had written one of these contracts needs to hear about that
         /// contract, not about a vehicle it may know nothing else about.
+        ///
+        /// Their certificates are revoked as well. Where that fails the contract is gone all the
+        /// same, unlike one that is deleted by itself: kept, it would be handed to a car that has
+        /// been sold.
         /// </remarks>
         private async Task DropContractsOf(PCID PCID)
         {
 
             foreach (var contract in await Store.RemoveByVehicle(PCID))
+            {
+
+                var failure = await Revoke(contract, CancellationToken.None);
+
+                if (failure is not null && OnContractRevocationFailed is not null)
+                    await OnContractRevocationFailed.Invoke(contract, failure);
+
                 if (OnContractRemoved is not null)
                     await OnContractRemoved.Invoke(contract);
+
+            }
 
         }
 
@@ -206,6 +439,9 @@ namespace cloud.charging.open.protocols.opcp
                     // station can pass on.
                     var alwaysReturnEXI = ReadBooleanHeader(request, CCP_HTTPClient.AlwaysReturnEXIHeader, true);
 
+                    // The 'broadcast' header is not read. Set, it forbids passing the request on to
+                    // other ecosystems, and this pool never does.
+
                     #region Read what the vehicle asked for
 
                     var requestText = json.Value<String>("certificateInstallationReq");
@@ -231,7 +467,16 @@ namespace cloud.charging.open.protocols.opcp
 
                     #region Pick a contract
 
-                    var contracts = await Store.GetByVehicle(decoded.PCID);
+                    var now       = DateTimeOffset.UtcNow;
+                    var trusted   = await RootsKnownTo(decoded);
+
+                    // A contract that is over, or signed under a V2G root this vehicle has never
+                    // heard of, is one it would refuse.
+                    var contracts = (await Store.GetByVehicle(decoded.PCID)).
+                                        Where(contract => !HasExpired(contract, now)).
+                                        Where(contract => trusted is null ||
+                                                          trusted.Contains(contract.CpsV2GRootCertificateFingerprint ?? "")).
+                                        ToArray();
 
                     // What the vehicle asked for first, if it has it; otherwise its default.
                     // For ISO 15118-2 exactly one contract goes back, which is why the array
@@ -256,14 +501,14 @@ namespace cloud.charging.open.protocols.opcp
                         // be given something it can pass on to the car.
                         return Respond(request,
                                        HTTPStatusCode.NotFound,
-                                       WrapInstallation(Codec.EncodeNegativeResponse("Contract or Vehicle not found."),
+                                       WrapInstallation(Codec.EncodeNegativeResponse("Contract or Vehicle not found.", decoded.SessionId),
                                                         null));
 
                     }
 
                     #endregion
 
-                    if (!Codec.TryEncodeInstallationResponse(chosen.SignedContractDataXML, out var installationResponse, out var encodeError))
+                    if (!Codec.TryEncodeInstallationResponse(chosen.SignedContractDataXML, out var installationResponse, out var encodeError, decoded.SessionId))
                         return Refuse(request, HTTPStatusCode.InternalServerError, encodeError);
 
                     // The end of the whole story: a contract left the pool for the car it was
@@ -312,13 +557,19 @@ namespace cloud.charging.open.protocols.opcp
                                       HTTPStatusCode.BadRequest,
                                       $"The given EMAID '{contractData.EMAId}' is not the contract that was signed!");
 
+                    if (inner.ContractCertificate.NotAfter < DateTimeOffset.UtcNow)
+                        return Refuse(request,
+                                      HTTPStatusCode.BadRequest,
+                                      "The validUntil date of contract certificate is in the past.");
+
                     #endregion
 
                     #region And whoever signed it has to be somebody
 
                     // A genuine signature only says that the data is what its signer signed. Who
-                    // that signer is follows from the V2G root it chains to - the same check a
-                    // vehicle makes before it installs the contract.
+                    // that signer is follows from the V2G root it chains to, and from saying that
+                    // it is a provisioning service - the same check a vehicle makes before it
+                    // installs the contract.
                     if (!Codec.TryReadSigner(contractData.SignedContractDataXML, out var signer, out var signerSubCAs, out var signerError))
                         return Refuse(request, HTTPStatusCode.BadRequest, signerError);
 
@@ -326,7 +577,7 @@ namespace cloud.charging.open.protocols.opcp
                                           Select(rootCertificate => rootCertificate.Certificate).
                                           ToArray();
 
-                    var validation  = PnCChainValidator.Validate(signer, signerSubCAs, v2gRoots);
+                    var validation  = PnCChainValidator.ValidateContractDataSigner(signer, signerSubCAs, v2gRoots);
 
                     if (!validation.IsValid)
                         return Refuse(request,
@@ -384,19 +635,35 @@ namespace cloud.charging.open.protocols.opcp
                     if (!TryAuthorizeFor(request, tokenInfo, emaId, out response))
                         return response;
 
-                    var removed = await Store.Remove(emaId);
+                    var contract = await Store.Get(emaId);
 
-                    if (removed is null)
+                    if (contract is null)
                         return Refuse(request,
                                       HTTPStatusCode.NotFound,
                                       "The contract for the given EMAID not found.");
 
-                    if (OnContractRemoved is not null)
-                        await OnContractRemoved.Invoke(removed);
+                    // Revoked first and deleted afterwards. The other way round, a revocation that
+                    // fails would leave a good certificate nobody remembers.
+                    if (!ReadBooleanHeader(request, CCP_HTTPClient.SkipRevocationHeader, false))
+                    {
 
-                    // Deleting the default leaves the vehicle without one, on purpose.
-                    if (removed.IsDefault && OnDefaultContractLost is not null)
-                        await OnDefaultContractLost.Invoke(removed.PCID, removed.EMAId);
+                        var failure = await Revoke(contract, request.CancellationToken);
+
+                        if (failure is not null)
+                            return Refuse(request,
+                                          HTTPStatusCode.InternalServerError,
+                                          $"The contract certificate could not be revoked, so the contract was not deleted: {failure}");
+
+                    }
+
+                    var removed = await Store.Remove(emaId, contract.ContractCertificate);
+
+                    if (removed is null)
+                        return Refuse(request,
+                                      HTTPStatusCode.Conflict,
+                                      "The contract was changed while it was being deleted.");
+
+                    await Announce(removed);
 
                     return Respond(request, HTTPStatusCode.OK);
 
@@ -432,13 +699,44 @@ namespace cloud.charging.open.protocols.opcp
 
                     var contract = await Store.Get(emaId);
 
-                    if (contract is null || contract.PCID != pcid)
+                    #region What the manufacturer wants it to look like
+
+                    if (!TryParseSessionId(request.QueryString.GetString("sessionID"), out var sessionId))
+                        return Refuse(request,
+                                      HTTPStatusCode.BadRequest,
+                                      "Invalid SessionID format, make sure the length is maximum 8 characters and it is represented in HEX binary");
+
+                    var namespaceText    = request.QueryString.GetString("xsdMsgDefNamespace");
+                    var wantedNamespace  = XSD_MsgDefNamespace.TryParse(namespaceText ?? "");
+
+                    if (namespaceText.IsNotNullOrEmpty() && !wantedNamespace.HasValue)
+                        return Refuse(request,
+                                      HTTPStatusCode.BadRequest,
+                                      $"'{namespaceText}' is not a valid ISO 15118 message definition namespace!");
+
+                    var wantedRoot       = request.QueryString.GetString("cpsV2GRootCertificateFingerprint");
+
+                    #endregion
+
+                    // The pool has one signature for each contract. If that is not the one the
+                    // manufacturer needs for this car, there is none.
+                    if (contract is null                                                                     ||
+                        contract.PCID != pcid                                                                ||
+                        (wantedNamespace.HasValue && contract.XSDMsgDefNamespace != wantedNamespace.Value)   ||
+                        (wantedRoot.IsNotNullOrEmpty() &&
+                         !String.Equals(contract.CpsV2GRootCertificateFingerprint, wantedRoot, StringComparison.OrdinalIgnoreCase)))
+                    {
                         return Refuse(request,
                                       HTTPStatusCode.NotFound,
                                       "The contract for the given EMAID not found.");
+                    }
 
-                    if (!Codec.TryEncodeInstallationResponse(contract.SignedContractDataXML, out var installationResponse, out var encodeError))
+                    if (!Codec.TryEncodeInstallationResponse(contract.SignedContractDataXML, out var installationResponse, out var encodeError, sessionId))
                         return Refuse(request, HTTPStatusCode.InternalServerError, encodeError);
+
+                    // The specification counts this as a delivery just like a car plugging in.
+                    if (OnContractDelivered is not null)
+                        await OnContractDelivered.Invoke(contract);
 
                     // Flat, not wrapped: a different operation with a different shape, and the
                     // manufacturer still has to make the ISO checks itself before handing this
@@ -580,6 +878,58 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
+
+        #region (private) RootsKnownTo(InstallationRequest)
+
+        /// <summary>
+        /// The fingerprints of the admitted V2G roots a vehicle says it trusts, or null when it
+        /// names none and there is nothing to go by.
+        /// </summary>
+        private async Task<HashSet<String>?> RootsKnownTo(CertificateInstallationRequest InstallationRequest)
+        {
+
+            var named = InstallationRequest.RootCertificateIds.ToArray();
+
+            if (named.Length == 0)
+                return null;
+
+            return (await RootCertificates.GetAll(RootCertificateType.V2G)).
+                       Select(rootCertificate => rootCertificate.Certificate).
+                       Where (certificate     => named.Any(id => id.Names(certificate))).
+                       Select(certificate     => certificate.SHA256Fingerprint).
+                       ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        }
+
+        #endregion
+
+        #region (private, static) TryParseSessionId(Text, out SessionId)
+
+        /// <summary>
+        /// Read an ISO 15118 session identification: up to eight bytes in hexadecimal.
+        /// </summary>
+        /// <remarks>
+        /// The specification's error message says eight characters. ISO 15118 has eight bytes, and
+        /// that is what a session identification of a vehicle has.
+        /// </remarks>
+        private static Boolean TryParseSessionId(String? Text, out Byte[]? SessionId)
+        {
+
+            SessionId = null;
+
+            // The parameter may be there and empty.
+            if (Text.IsNullOrEmpty())
+                return true;
+
+            if (Text!.Length > 16 || Text.Length % 2 != 0 || !Text.All(Char.IsAsciiHexDigit))
+                return false;
+
+            SessionId = Convert.FromHexString(Text);
+            return true;
+
+        }
+
+        #endregion
 
         #region (private, static) WrapInstallation(Response, Contract)
 

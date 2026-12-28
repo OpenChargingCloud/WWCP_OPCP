@@ -58,6 +58,11 @@ namespace cloud.charging.open.protocols.opcp
         Task<SignedContractData?> Get(EMA_Id EMAId);
 
         /// <summary>
+        /// Return every contract in the pool.
+        /// </summary>
+        Task<IEnumerable<SignedContractData>> GetAll();
+
+        /// <summary>
         /// Return every contract belonging to the given vehicle.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
@@ -81,8 +86,13 @@ namespace cloud.charging.open.protocols.opcp
         /// Remove the contract with the given EMAID.
         /// </summary>
         /// <param name="EMAId">A contract.</param>
+        /// <param name="ContractCertificate">
+        /// When given, the contract is only removed while it still has this certificate. Whoever
+        /// looked at a contract first and decided then must not remove the one that has replaced
+        /// it in the meantime.
+        /// </param>
         /// <returns>What was removed, or null when there was nothing.</returns>
-        Task<SignedContractData?> Remove(EMA_Id EMAId);
+        Task<SignedContractData?> Remove(EMA_Id EMAId, PnCCertificate? ContractCertificate = null);
 
         /// <summary>
         /// Remove every contract belonging to the given vehicle.
@@ -181,6 +191,19 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
+        #region GetAll        ()
+
+        /// <summary>
+        /// Return every contract in the pool.
+        /// </summary>
+        public Task<IEnumerable<SignedContractData>> GetAll()
+
+            => Task.FromResult<IEnumerable<SignedContractData>>(
+                   [.. contracts.Values.OrderBy(contract => contract.EMAId.ToString())]
+               );
+
+        #endregion
+
         #region GetByVehicle  (PCID)
 
         /// <summary>
@@ -240,20 +263,30 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region Remove        (EMAId)
+        #region Remove        (EMAId, ContractCertificate = null)
 
         /// <summary>
         /// Remove the contract with the given EMAID.
         /// </summary>
         /// <param name="EMAId">A contract.</param>
+        /// <param name="ContractCertificate">When given, only while the contract still has this certificate.</param>
         /// <remarks>
         /// Removing the default leaves the vehicle without one. That is the specification's rule,
         /// and the manufacturer is notified rather than the pool quietly promoting another.
         /// </remarks>
-        public Task<SignedContractData?> Remove(EMA_Id EMAId)
+        public Task<SignedContractData?> Remove(EMA_Id           EMAId,
+                                                PnCCertificate?  ContractCertificate   = null)
         {
             lock (writing)
             {
+
+                if (ContractCertificate is not null &&
+                    contracts.TryGetValue(EMAId, out var current) &&
+                    current.ContractCertificate != ContractCertificate)
+                {
+                    return Task.FromResult<SignedContractData?>(null);
+                }
+
                 return Task.FromResult(
                            contracts.TryRemove(EMAId, out var contract)
                                ? contract
