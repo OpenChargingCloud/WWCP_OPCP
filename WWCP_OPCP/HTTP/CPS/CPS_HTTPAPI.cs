@@ -136,9 +136,9 @@ namespace cloud.charging.open.protocols.opcp
         public event Func<SignedContractData, Boolean, Task>?  OnContractStored;
 
         /// <summary>
-        /// A contract that was to be signed under every V2G root was not signed with one of the
-        /// signing certificates. The operator is not told, and vehicles that know only its root
-        /// get nothing, so somebody here has to see to that.
+        /// A signing certificate was not used for a contract it was meant for. When there are
+        /// others the operator is not told, and vehicles that know only this one's V2G root get
+        /// nothing, so somebody here has to see to that.
         ///
         /// This is raised for every contract again, until the certificate has been replaced.
         /// </summary>
@@ -513,10 +513,16 @@ namespace cloud.charging.open.protocols.opcp
 
             #region A certificate to sign with
 
-            var (signer, refusal) = await SelectSigner(Request, SignRequest.CpsV2GRootCertificateFingerprint);
+            // There is room for one signature in the answer.
+            var (signers, refusal) = await SelectSigners(Request,
+                                                         emaId.Value,
+                                                         SignRequest.CpsV2GRootCertificateFingerprint,
+                                                         OnlyOne: true);
 
-            if (signer is null)
+            if (signers.Length == 0)
                 return refusal!;
+
+            var signer = signers[0];
 
             #endregion
 
@@ -779,38 +785,103 @@ namespace cloud.charging.open.protocols.opcp
         #endregion
 
 
-        #region (private) SelectSigner(Request, Fingerprint)
+        #region (private, static) ProblemWith(Certificate, Timestamp)
 
         /// <summary>
-        /// Pick the certificate to sign with: the one anchored to the V2G root the operator named,
-        /// or - when it named none - whichever this service prefers.
+        /// Why neither a pool nor a vehicle would accept what is signed with the given certificate,
+        /// or null when they would.
         /// </summary>
-        /// <returns>The signer, or why there is none.</returns>
+        private static (SkippedSignerReason Reason, String Description)? ProblemWith(PnCCertificate  Certificate,
+                                                                                     DateTimeOffset  Timestamp)
+
+            => !PnCChainValidator.MaySignContractData(Certificate)
+                   ? (SkippedSignerReason.NotAProvisioningService,
+                      $"The signing certificate '{Certificate.CommonName}' is not that of a certificate provisioning service!")
+
+             : Certificate.NotAfter  < Timestamp
+                   ? (SkippedSignerReason.Expired,
+                      $"The signing certificate '{Certificate.CommonName}' expired at {Certificate.NotAfter:u}!")
+
+             : Certificate.NotBefore > Timestamp
+                   ? (SkippedSignerReason.NotYetValid,
+                      $"The signing certificate '{Certificate.CommonName}' is not valid before {Certificate.NotBefore:u}!")
+
+             : null;
+
+        #endregion
+
+        #region (private) SelectSigners(Request, EMAId, Fingerprint, OnlyOne = false)
+
+        /// <summary>
+        /// Pick the certificates to sign with: the one anchored to the V2G root the operator named,
+        /// or - when it named none - one for each root this service can sign under, the one it
+        /// prefers first.
+        /// </summary>
+        /// <param name="Request">The HTTP request.</param>
+        /// <param name="EMAId">The contract to sign.</param>
+        /// <param name="Fingerprint">The V2G root the operator named, if any.</param>
+        /// <param name="OnlyOne">Whether the first good one is enough.</param>
+        /// <returns>The signers, or why there are none.</returns>
         /// <remarks>
-        /// Naming a root this service cannot sign under is the operator's mistake and gets a 400;
-        /// having no signing certificate at all is this service's, and gets a 500. Signing under
-        /// some other root instead would produce contract data the cars this operator asked about
-        /// cannot verify.
+        /// Certificates nobody would accept are never signed with, whether the operator asked for
+        /// their root or not, and each of them is reported by <see cref="OnSignerSkipped"/>.
+        ///
+        /// Naming a root this service has no certificate for is the operator's mistake and gets a
+        /// 400; having none that is any good is this service's, and gets a 500. Signing under some
+        /// other root instead would produce contract data the cars this operator asked about cannot
+        /// verify.
         /// </remarks>
-        private async Task<(IssuedCertificate? Signer, HTTPResponse? Response)>
-            SelectSigner(HTTPRequest  Request,
-                         String?      Fingerprint)
+        private async Task<(IssuedCertificate[] Signers, HTTPResponse? Response)>
+            SelectSigners(HTTPRequest  Request,
+                          EMA_Id       EMAId,
+                          String?      Fingerprint,
+                          Boolean      OnlyOne   = false)
         {
 
-            var signer = await Signers.Get(Fingerprint);
+            var     now      = DateTimeOffset.UtcNow;
+            var     signers  = new List<IssuedCertificate>();
+            String? why      = null;
 
-            // Neither a pool nor a vehicle accepts what any other certificate signs.
-            if (signer is not null && !PnCChainValidator.MaySignContractData(signer.Certificate))
-                return (null,
-                        Refuse(Request,
-                               HTTPStatusCode.InternalServerError,
-                               $"The signing certificate '{signer.Certificate.CommonName}' is not that of a certificate provisioning service!"));
+            // While a certificate is being replaced, there may be two for the same root.
+            foreach (var signer in (await Signers.GetAll()).
+                                       Where     (signer => Fingerprint.IsNullOrEmpty() ||
+                                                            signer.Root.Certificate.SHA256Fingerprint.Equals(Fingerprint, StringComparison.OrdinalIgnoreCase)).
+                                       Prepend   (await Signers.Get(Fingerprint)).
+                                       OfType<IssuedCertificate>().
+                                       DistinctBy(signer => signer.Certificate.SHA256Fingerprint))
+            {
 
-            if (signer is not null)
-                return (signer, null);
+                if (ProblemWith(signer.Certificate, now) is var (reason, description))
+                {
 
-            return (null,
-                    Fingerprint.IsNotNullOrEmpty()
+                    why ??= description;
+
+                    await ReportSkippedSigner(
+                              new SkippedSigner(
+                                  signer.Certificate,
+                                  signer.Root.Certificate,
+                                  EMAId,
+                                  reason,
+                                  description
+                              )
+                          );
+
+                    continue;
+
+                }
+
+                signers.Add(signer);
+
+                if (OnlyOne)
+                    break;
+
+            }
+
+            if (signers.Count > 0)
+                return ([.. signers.DistinctBy(signer => signer.Root.Certificate.SHA256Fingerprint)], null);
+
+            return ([],
+                    why is null && Fingerprint.IsNotNullOrEmpty()
 
                         ? Refuse(Request,
                                  HTTPStatusCode.BadRequest,
@@ -818,91 +889,7 @@ namespace cloud.charging.open.protocols.opcp
 
                         : Refuse(Request,
                                  HTTPStatusCode.InternalServerError,
-                                 "This contract provisioning service has no signing certificate!"));
-
-        }
-
-        #endregion
-
-        #region (private) SelectSigners(Request, EMAId, Fingerprint)
-
-        /// <summary>
-        /// Pick the certificates to sign with: the one anchored to the V2G root the operator named,
-        /// or - when it named none - one for each root this service can sign under, the one it
-        /// prefers first.
-        /// </summary>
-        /// <returns>The signers, or why there are none.</returns>
-        /// <remarks>
-        /// Nobody chose these one by one, so those no car would accept are left out: certificates
-        /// that have expired, or that are not those of a provisioning service. Each of them is
-        /// reported by <see cref="OnSignerSkipped"/>.
-        /// </remarks>
-        private async Task<(IssuedCertificate[] Signers, HTTPResponse? Response)>
-            SelectSigners(HTTPRequest  Request,
-                          EMA_Id       EMAId,
-                          String?      Fingerprint)
-        {
-
-            var (preferred, refusal) = await SelectSigner(Request, Fingerprint);
-
-            if (Fingerprint.IsNotNullOrEmpty())
-                return preferred is not null
-                           ? ([ preferred ], null)
-                           : ([],            refusal);
-
-            var now         = DateTimeOffset.UtcNow;
-            var acceptable  = new List<IssuedCertificate>();
-
-            foreach (var signer in (await Signers.GetAll()).
-                                       Prepend   (preferred).
-                                       OfType<IssuedCertificate>().
-                                       DistinctBy(signer => signer.Certificate.SHA256Fingerprint))
-            {
-
-                var certificate = signer.Certificate;
-
-                (SkippedSignerReason Reason, String Description)? problem =
-
-                    !PnCChainValidator.MaySignContractData(certificate)
-                        ? (SkippedSignerReason.NotAProvisioningService,
-                           $"The signing certificate '{certificate.CommonName}' is not that of a certificate provisioning service!")
-
-                  : certificate.NotAfter  < now
-                        ? (SkippedSignerReason.Expired,
-                           $"The signing certificate '{certificate.CommonName}' expired at {certificate.NotAfter:u}!")
-
-                  : certificate.NotBefore > now
-                        ? (SkippedSignerReason.NotYetValid,
-                           $"The signing certificate '{certificate.CommonName}' is not valid before {certificate.NotBefore:u}!")
-
-                  : null;
-
-                if (problem.HasValue)
-                    await ReportSkippedSigner(
-                              new SkippedSigner(
-                                  certificate,
-                                  signer.Root.Certificate,
-                                  EMAId,
-                                  problem.Value.Reason,
-                                  problem.Value.Description
-                              )
-                          );
-
-                else
-                    acceptable.Add(signer);
-
-            }
-
-            var signers     = acceptable.
-                                  DistinctBy(signer => signer.Root.Certificate.SHA256Fingerprint).
-                                  ToArray();
-
-            return signers.Length > 0
-                       ? (signers, null)
-                       : ([],
-                          refusal ?? Refuse(Request,
-                                            HTTPStatusCode.InternalServerError,
-                                            "This contract provisioning service has no valid signing certificate!"));
+                                 why ?? "This contract provisioning service has no signing certificate!"));
 
         }
 

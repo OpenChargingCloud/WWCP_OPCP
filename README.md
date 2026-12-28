@@ -134,7 +134,7 @@ each, with the same contract certificate, and every car gets the signature it ca
 certificate is a renewal and replaces all of them. A provisioning service that issues the contract
 certificate itself signs it under all of its V2G roots at once, unless the operator names one. Listen to
 its `OnSignerSkipped` to learn when one of its signing certificates was of no use, because it has expired
-for example: the operator is not told.
+for example: the operator is only told when there is no other to sign with.
 
 If you also run the authority
 that issues contract certificates, tell the pool how to revoke them, or a deleted contract stays good:

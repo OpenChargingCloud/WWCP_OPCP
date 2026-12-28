@@ -55,8 +55,8 @@ namespace cloud.charging.open.protocols.opcp
 
 
     /// <summary>
-    /// A signing certificate that a contract was not signed with, although the operator wanted it
-    /// signed under every V2G root.
+    /// A signing certificate that a contract was not signed with, although the operator asked for
+    /// its V2G root, or for none in particular.
     /// </summary>
     /// <param name="Certificate">The signing certificate.</param>
     /// <param name="V2GRoot">The V2G root it anchors to. Vehicles that know only this one may get no contract.</param>

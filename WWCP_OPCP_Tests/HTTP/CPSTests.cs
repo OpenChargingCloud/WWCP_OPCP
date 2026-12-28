@@ -902,10 +902,173 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
         #endregion
 
+        #region A_service_never_signs_outside_the_validity_of_its_certificate()
+
+        /// <summary>
+        /// Not even when the operator asks for that very root. It gets an error and the reason,
+        /// rather than a contract no car accepts.
+        /// </summary>
+        [Test]
+        public async Task A_service_never_signs_outside_the_validity_of_its_certificate([Values] Boolean  Expired,
+                                                                                        [Values] Boolean  Generate,
+                                                                                        [Values] Boolean  NameTheRoot)
+        {
+
+            var elsewhere  = new PnCTestPKI(Name: "Elsewhere");
+            var useless    = Expired
+                                 ? elsewhere.IssueCPSSigningCertificate(LifeTime: TimeSpan.FromMilliseconds(1))
+                                 : NotYetValid(elsewhere);
+            var root       = NameTheRoot ? elsewhere.V2GRoot.Certificate.SHA256Fingerprint : null;
+            var reasons    = new List<SkippedSignerReason>();
+
+            // With the root named, a good certificate under another one is no way out.
+            await WithSigners(NameTheRoot ? [ useless, cpsSigner ] : [ useless ], async (service, mobilityOperator) => {
+
+                service.OnSignerSkipped += signer => {
+                    reasons.Add(signer.Reason);
+                    return Task.CompletedTask;
+                };
+
+                var (status, error) = await Ask(mobilityOperator, Generate, root);
+
+                Assert.Multiple(() => {
+                    Assert.That(status,   Is.EqualTo(HTTPStatusCode.InternalServerError));
+                    Assert.That(error,    Does.Contain(Expired ? "expired at" : "is not valid before"));
+                    Assert.That(reasons,  Is.EqualTo(new[] { Expired ? SkippedSignerReason.Expired : SkippedSignerReason.NotYetValid }));
+                });
+
+            });
+
+            Assert.That(await ccpAPI.Store.Get(emaId),  Is.Null);
+
+        }
+
+        #endregion
+
+        #region A_replaced_certificate_is_used_while_the_old_one_is_still_there()
+
+        [Test]
+        public async Task A_replaced_certificate_is_used_while_the_old_one_is_still_there([Values] Boolean  Generate,
+                                                                                          [Values] Boolean  NameTheRoot)
+        {
+
+            var expired  = pki.IssueCPSSigningCertificate("The one before", TimeSpan.FromMilliseconds(1));
+            var root     = pki.V2GRoot.Certificate.SHA256Fingerprint;
+
+            await WithSigners([ expired, cpsSigner ], async (_, mobilityOperator) => {
+                var (status, error) = await Ask(mobilityOperator, Generate, NameTheRoot ? root : null);
+                Assert.That(status,  Is.EqualTo(HTTPStatusCode.Created), error);
+            });
+
+            var held     = await ccpAPI.Store.Get(emaId);
+
+            Assert.That(new TestContractDataCodec().TryReadSigner(held!.SignedContractDataXML, out var signer, out _, out var why),  Is.True, why);
+            Assert.That(signer,                                 Is.EqualTo(cpsSigner.Certificate));
+            Assert.That(held.CpsV2GRootCertificateFingerprint,  Is.EqualTo(root));
+
+        }
+
+        #endregion
+
+        #region An_operator_that_names_no_root_gets_a_signature_that_is_good()
+
+        /// <summary>
+        /// The service decides which root to sign under, so it does not decide for one it has only
+        /// an expired certificate for. The answer says which it was.
+        /// </summary>
+        [Test]
+        public async Task An_operator_that_names_no_root_gets_a_signature_that_is_good()
+        {
+
+            var expired  = new PnCTestPKI(Name: "Expired").IssueCPSSigningCertificate(LifeTime: TimeSpan.FromMilliseconds(1));
+            var skipped  = new List<SkippedSigner>();
+
+            await WithSigners([ expired, cpsSigner ], async (service, mobilityOperator) => {
+
+                service.OnSignerSkipped += signer => {
+                    skipped.Add(signer);
+                    return Task.CompletedTask;
+                };
+
+                var signed = await mobilityOperator.SignContractData(OwnContractData(emaId, vehicle), PCID: pcid);
+
+                Assert.That(signed.IsSuccess,  Is.True, signed.Error?.ToString());
+                Assert.That(signed.Data!.CpsV2GRootCertificateFingerprint,  Is.EqualTo(pki.V2GRoot.Certificate.SHA256Fingerprint));
+
+            });
+
+            Assert.That(skipped.Select(signer => signer.Certificate),  Is.EqualTo(new[] { expired.Certificate }));
+
+        }
+
+        #endregion
+
+        #region (private) Ask(MobilityOperator, Generate, Root), NotYetValid(PKI)
+
+        /// <summary>
+        /// Have a contract generated, or one of the operator's own signed.
+        /// </summary>
+        private async Task<(HTTPStatusCode? Status, String? Error)> Ask(CPS_HTTPClient  MobilityOperator,
+                                                                        Boolean         Generate,
+                                                                        String?         Root)
+        {
+
+            if (Generate)
+            {
+
+                var generated = await MobilityOperator.GenerateSignedContractData(emaId, pcid,
+                                                                                  DateTimeOffset.UtcNow,
+                                                                                  DateTimeOffset.UtcNow.AddYears(1),
+                                                                                  CpsV2GRootCertificateFingerprint: Root);
+
+                return (generated.HTTPStatusCode, generated.Error?.ToString());
+
+            }
+
+            var signed = await MobilityOperator.SignContractData(OwnContractData(emaId, vehicle),
+                                                                 PCID:                              pcid,
+                                                                 CpsV2GRootCertificateFingerprint:  Root);
+
+            return (signed.HTTPStatusCode, signed.Error?.ToString());
+
+        }
+
+        /// <summary>
+        /// A signing certificate that becomes valid tomorrow. A PKI here has no way to issue one.
+        /// </summary>
+        private static IssuedCertificate NotYetValid(PnCTestPKI PKI)
+        {
+
+            var today      = PKI.IssueCPSSigningCertificate();
+            var template   = new Org.BouncyCastle.X509.X509Certificate(today.Certificate.DER);
+            var generator  = new Org.BouncyCastle.X509.X509V3CertificateGenerator();
+
+            generator.SetSerialNumber(template.SerialNumber.Add(Org.BouncyCastle.Math.BigInteger.One));
+            generator.SetIssuerDN    (template.IssuerDN);
+            generator.SetSubjectDN   (template.SubjectDN);
+            generator.SetPublicKey   (today.PublicKey);
+            generator.SetNotBefore   (DateTime.UtcNow.AddDays(1));
+            generator.SetNotAfter    (DateTime.UtcNow.AddDays(30));
+
+            return new IssuedCertificate(
+                       PnCCertificate.From(
+                           generator.Generate(
+                               new Org.BouncyCastle.Crypto.Operators.Asn1SignatureFactory("SHA256withECDSA", today.Issuer!.PrivateKey)
+                           )
+                       ),
+                       today.KeyPair,
+                       today.Issuer
+                   );
+
+        }
+
+        #endregion
+
         #region Nothing_is_reported_when_no_signer_was_skipped()
 
         /// <summary>
-        /// Neither when all of them signed, nor when the operator asked for one of them only.
+        /// Neither when all of them signed, nor when the operator asked for a root whose
+        /// certificate is good.
         /// </summary>
         [Test]
         public async Task Nothing_is_reported_when_no_signer_was_skipped()
@@ -969,7 +1132,8 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
         /// <summary>
         /// Run a provisioning service of its own that signs with the given certificates and files
-        /// in the pool of this ecosystem, and an operator without a PKI that talks to it.
+        /// in the pool of this ecosystem, and an operator that talks to it and may bring its own
+        /// contract certificate or have one issued.
         /// </summary>
         private async Task WithSigners(IssuedCertificate[]                       Signers,
                                        Func<CPS_HTTPAPI, CPS_HTTPClient, Task>   Do)
@@ -990,7 +1154,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                 await Do(service,
                          new CPS_HTTPClient(
                              URL.Parse($"http://127.0.0.1:{server.TCPPort}"),
-                             TokenFor([ OPCPRole.MO_V2GPKI ], null, [ emaId.ProviderId ])
+                             TokenFor([ OPCPRole.MO, OPCPRole.MO_ExternalPKI, OPCPRole.MO_V2GPKI ], null, [ emaId.ProviderId ])
                          ));
 
             }

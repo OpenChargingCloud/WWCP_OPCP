@@ -787,6 +787,10 @@ The Certificate Provisioning Service, the other half of this phase:
 * **`OnSignerSkipped` reports each of them**, with its V2G root, the contract and the reason, for every
   contract anew. `UnsuitableForThisContract` is normal in a service with roots for both generations; the
   other reasons need somebody to act. A listener that throws is logged and does not cost the contract.
+* **It never signs with a certificate that is expired, not valid yet or not `DC=CPS`**, not even when the
+  operator names its root or brings its own contract: that is a 500 with the reason, and is reported as
+  well. Another certificate for the same root is used if there is one. `cps/signer` still lists them all,
+  with their validity.
 * **`contractData/signed` still signs under one root**, because its answer has room for one signature. The
   operator has the certificate, and can call it once for each root.
 
