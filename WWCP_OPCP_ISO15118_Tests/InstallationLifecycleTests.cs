@@ -204,21 +204,27 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
             var elsewhere   = new PnCTestPKI(pki.Algorithm, "Elsewhere");
             var otherCurve  = new PnCTestPKI(isISO15118_20 ? SignatureAlgorithm.secp256r1 : SignatureAlgorithm.secp521r1, "Other");
             var server      = await HTTPServer.StartNew();
+            var skipped     = new List<SkippedSigner>();
 
             await rcpAPI.Store.Add(new RootCertificate(RootCertificateType.V2G, elsewhere.V2GRoot.Certificate));
 
             try
             {
 
-                _ = new CPS_HTTPAPI(server,
-                                    new InMemoryCpsSignerStore(otherCurve.IssueCPSSigningCertificate(),
-                                                               cpsSigner,
-                                                               elsewhere. IssueCPSSigningCertificate()),
-                                    Codec:                      Codec,
-                                    ContractCertificatePool:    ccpAPI.Store,
-                                    Vehicles:                   pcpAPI.Store,
-                                    ContractCertificateIssuer:  CPS_HTTPAPI.IssuedBy(pki.V2GMOSubCA2),
-                                    AccessTokenValidator:       tokenIssuer);
+                var service   = new CPS_HTTPAPI(server,
+                                                new InMemoryCpsSignerStore(otherCurve.IssueCPSSigningCertificate(),
+                                                                           cpsSigner,
+                                                                           elsewhere. IssueCPSSigningCertificate()),
+                                                Codec:                      Codec,
+                                                ContractCertificatePool:    ccpAPI.Store,
+                                                Vehicles:                   pcpAPI.Store,
+                                                ContractCertificateIssuer:  CPS_HTTPAPI.IssuedBy(pki.V2GMOSubCA2),
+                                                AccessTokenValidator:       tokenIssuer);
+
+                service.OnSignerSkipped += signer => {
+                    skipped.Add(signer);
+                    return Task.CompletedTask;
+                };
 
                 var generated = await new CPS_HTTPClient(
                                           URL.Parse($"http://127.0.0.1:{server.TCPPort}"),
@@ -240,6 +246,9 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
             }
 
             Assert.That((await ccpAPI.Store.Get(emaId))!.Signatures,  Has.Exactly(2).Items);
+
+            Assert.That(skipped.Select(signer => (signer.V2GRoot, signer.Reason)),
+                        Is.EqualTo(new[] { (otherCurve.V2GRoot.Certificate, SkippedSignerReason.UnsuitableForThisContract) }));
 
             foreach (var root in new[] { pki.V2GRoot.Certificate, elsewhere.V2GRoot.Certificate })
             {

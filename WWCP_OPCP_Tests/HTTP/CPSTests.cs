@@ -857,6 +857,114 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
         #endregion
 
+        #region Skipped_signers_are_reported_with_their_root_and_the_reason()
+
+        /// <summary>
+        /// The operator gets its contract and is not told that some cars will not. This is how the
+        /// service finds out, whether or not there is a contract in the end.
+        /// </summary>
+        [TestCase(true)]
+        [TestCase(false)]
+        public async Task Skipped_signers_are_reported_with_their_root_and_the_reason(Boolean WithAGoodOne)
+        {
+
+            var expired    = new PnCTestPKI(Name: "Expired").IssueCPSSigningCertificate(LifeTime: TimeSpan.FromMilliseconds(1));
+            var station    = new PnCTestPKI(Name: "Station").IssueSECCCertificate("DE*ICE*E45B*78C");
+            var skipped    = new List<SkippedSigner>();
+
+            await WithSigners(WithAGoodOne ? [ expired, station, cpsSigner ] : [ expired, station ], async (service, mobilityOperator) => {
+
+                service.OnSignerSkipped += signer => {
+                    skipped.Add(signer);
+                    return Task.CompletedTask;
+                };
+
+                var generated = await mobilityOperator.GenerateSignedContractData(emaId, pcid, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddYears(1));
+
+                Assert.That(generated.IsSuccess,  Is.EqualTo(WithAGoodOne), generated.Error?.ToString());
+
+            });
+
+            Assert.Multiple(() => {
+
+                Assert.That(skipped.Select(signer => (signer.Certificate, signer.V2GRoot, signer.Reason)),
+                            Is.EqualTo(new[] {
+                                (expired.Certificate, expired.Root.Certificate, SkippedSignerReason.Expired),
+                                (station.Certificate, station.Root.Certificate, SkippedSignerReason.NotAProvisioningService)
+                            }));
+
+                Assert.That(skipped.Select(signer => signer.EMAId),        Is.All.EqualTo(emaId));
+                Assert.That(skipped.Select(signer => signer.Description),  Is.All.Not.Empty);
+
+            });
+
+        }
+
+        #endregion
+
+        #region Nothing_is_reported_when_no_signer_was_skipped()
+
+        /// <summary>
+        /// Neither when all of them signed, nor when the operator asked for one of them only.
+        /// </summary>
+        [Test]
+        public async Task Nothing_is_reported_when_no_signer_was_skipped()
+        {
+
+            var elsewhere  = new PnCTestPKI(Name: "Elsewhere").IssueCPSSigningCertificate();
+            var expired    = new PnCTestPKI(Name: "Expired").  IssueCPSSigningCertificate(LifeTime: TimeSpan.FromMilliseconds(1));
+            var skipped    = 0;
+
+            async Task Generate(IssuedCertificate[] Signers, String? Root)
+                => await WithSigners(Signers, async (service, mobilityOperator) => {
+
+                       service.OnSignerSkipped += _ => {
+                           skipped++;
+                           return Task.CompletedTask;
+                       };
+
+                       var generated = await mobilityOperator.GenerateSignedContractData(emaId, pcid,
+                                                                                         DateTimeOffset.UtcNow,
+                                                                                         DateTimeOffset.UtcNow.AddYears(1),
+                                                                                         CpsV2GRootCertificateFingerprint: Root);
+
+                       Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
+
+                   });
+
+            await Generate([ cpsSigner, elsewhere ], null);
+            await Generate([ cpsSigner, expired   ], pki.V2GRoot.Certificate.SHA256Fingerprint);
+
+            Assert.That(skipped,  Is.Zero);
+
+        }
+
+        #endregion
+
+        #region An_alarm_that_fails_does_not_cost_the_contract()
+
+        [Test]
+        public async Task An_alarm_that_fails_does_not_cost_the_contract()
+        {
+
+            var expired = new PnCTestPKI(Name: "Expired").IssueCPSSigningCertificate(LifeTime: TimeSpan.FromMilliseconds(1));
+
+            await WithSigners([ expired, cpsSigner ], async (service, mobilityOperator) => {
+
+                service.OnSignerSkipped += _ => throw new InvalidOperationException("The pager is out of battery.");
+
+                var generated = await mobilityOperator.GenerateSignedContractData(emaId, pcid, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddYears(1));
+
+                Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
+
+            });
+
+            Assert.That(await ccpAPI.Store.Get(emaId),  Is.Not.Null);
+
+        }
+
+        #endregion
+
         #region (private) WithSigners(Signers, Do)
 
         /// <summary>

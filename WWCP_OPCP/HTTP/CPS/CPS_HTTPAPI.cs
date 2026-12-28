@@ -135,6 +135,15 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         public event Func<SignedContractData, Boolean, Task>?  OnContractStored;
 
+        /// <summary>
+        /// A contract that was to be signed under every V2G root was not signed with one of the
+        /// signing certificates. The operator is not told, and vehicles that know only its root
+        /// get nothing, so somebody here has to see to that.
+        ///
+        /// This is raised for every contract again, until the certificate has been replaced.
+        /// </summary>
+        public event Func<SkippedSigner, Task>?                OnSignerSkipped;
+
         #endregion
 
         #region Constructor(s)
@@ -642,7 +651,9 @@ namespace cloud.charging.open.protocols.opcp
 
             #region Certificates to sign with, and an authority to issue with
 
-            var (signers, refusal) = await SelectSigners(Request, GenerateRequest.CpsV2GRootCertificateFingerprint);
+            var (signers, refusal) = await SelectSigners(Request,
+                                                                 GenerateRequest.EMAId,
+                                                                 GenerateRequest.CpsV2GRootCertificateFingerprint);
 
             if (signers.Length == 0)
                 return refusal!;
@@ -673,6 +684,7 @@ namespace cloud.charging.open.protocols.opcp
                               "The issued contract certificate has no certification authority above it!");
 
             var      signatures   = new List<ContractSignature>();
+            var      unsuitable   = new List<SkippedSigner>();
             String?  unsupported  = null;
 
             try
@@ -717,6 +729,16 @@ namespace cloud.charging.open.protocols.opcp
                         // One root may be for the other generation of ISO 15118. That is no reason
                         // to withhold the contract from the cars of the others.
                         unsupported ??= e.Message;
+
+                        unsuitable.Add(
+                            new SkippedSigner(
+                                signer.Certificate,
+                                signer.Root.Certificate,
+                                GenerateRequest.EMAId,
+                                SkippedSignerReason.UnsuitableForThisContract,
+                                e.Message
+                            )
+                        );
                     }
                 }
 
@@ -730,6 +752,11 @@ namespace cloud.charging.open.protocols.opcp
             // than the request says.
             if (signatures.Count == 0)
                 return Refuse(Request, HTTPStatusCode.BadRequest, unsupported!);
+
+            // Only now: when no signer will do, it is the request that does not fit, and whoever
+            // sent it has just been told.
+            foreach (var skipped in unsuitable)
+                await ReportSkippedSigner(skipped);
 
             #endregion
 
@@ -797,7 +824,7 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region (private) SelectSigners(Request, Fingerprint)
+        #region (private) SelectSigners(Request, EMAId, Fingerprint)
 
         /// <summary>
         /// Pick the certificates to sign with: the one anchored to the V2G root the operator named,
@@ -807,10 +834,12 @@ namespace cloud.charging.open.protocols.opcp
         /// <returns>The signers, or why there are none.</returns>
         /// <remarks>
         /// Nobody chose these one by one, so those no car would accept are left out: certificates
-        /// that have expired, or that are not those of a provisioning service.
+        /// that have expired, or that are not those of a provisioning service. Each of them is
+        /// reported by <see cref="OnSignerSkipped"/>.
         /// </remarks>
         private async Task<(IssuedCertificate[] Signers, HTTPResponse? Response)>
             SelectSigners(HTTPRequest  Request,
+                          EMA_Id       EMAId,
                           String?      Fingerprint)
         {
 
@@ -821,16 +850,52 @@ namespace cloud.charging.open.protocols.opcp
                            ? ([ preferred ], null)
                            : ([],            refusal);
 
-            var now      = DateTimeOffset.UtcNow;
+            var now         = DateTimeOffset.UtcNow;
+            var acceptable  = new List<IssuedCertificate>();
 
-            var signers  = (await Signers.GetAll()).
-                               Prepend   (preferred).
-                               OfType<IssuedCertificate>().
-                               Where     (signer => PnCChainValidator.MaySignContractData(signer.Certificate) &&
-                                                    signer.Certificate.NotBefore <= now &&
-                                                    signer.Certificate.NotAfter  >= now).
-                               DistinctBy(signer => signer.Root.Certificate.SHA256Fingerprint).
-                               ToArray();
+            foreach (var signer in (await Signers.GetAll()).
+                                       Prepend   (preferred).
+                                       OfType<IssuedCertificate>().
+                                       DistinctBy(signer => signer.Certificate.SHA256Fingerprint))
+            {
+
+                var certificate = signer.Certificate;
+
+                (SkippedSignerReason Reason, String Description)? problem =
+
+                    !PnCChainValidator.MaySignContractData(certificate)
+                        ? (SkippedSignerReason.NotAProvisioningService,
+                           $"The signing certificate '{certificate.CommonName}' is not that of a certificate provisioning service!")
+
+                  : certificate.NotAfter  < now
+                        ? (SkippedSignerReason.Expired,
+                           $"The signing certificate '{certificate.CommonName}' expired at {certificate.NotAfter:u}!")
+
+                  : certificate.NotBefore > now
+                        ? (SkippedSignerReason.NotYetValid,
+                           $"The signing certificate '{certificate.CommonName}' is not valid before {certificate.NotBefore:u}!")
+
+                  : null;
+
+                if (problem.HasValue)
+                    await ReportSkippedSigner(
+                              new SkippedSigner(
+                                  certificate,
+                                  signer.Root.Certificate,
+                                  EMAId,
+                                  problem.Value.Reason,
+                                  problem.Value.Description
+                              )
+                          );
+
+                else
+                    acceptable.Add(signer);
+
+            }
+
+            var signers     = acceptable.
+                                  DistinctBy(signer => signer.Root.Certificate.SHA256Fingerprint).
+                                  ToArray();
 
             return signers.Length > 0
                        ? (signers, null)
@@ -838,6 +903,31 @@ namespace cloud.charging.open.protocols.opcp
                           refusal ?? Refuse(Request,
                                             HTTPStatusCode.InternalServerError,
                                             "This contract provisioning service has no valid signing certificate!"));
+
+        }
+
+        #endregion
+
+        #region (private) ReportSkippedSigner(Skipped)
+
+        /// <summary>
+        /// Report a signing certificate that was skipped. An alarm that fails is logged and nothing
+        /// more: the vehicles of the other roots still get their contract.
+        /// </summary>
+        private async Task ReportSkippedSigner(SkippedSigner Skipped)
+        {
+
+            if (OnSignerSkipped is null)
+                return;
+
+            try
+            {
+                await OnSignerSkipped.Invoke(Skipped);
+            }
+            catch (Exception e)
+            {
+                DebugX.LogException(e, $"{nameof(CPS_HTTPAPI)}.{nameof(OnSignerSkipped)}");
+            }
 
         }
 

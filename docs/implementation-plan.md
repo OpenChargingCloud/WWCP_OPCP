@@ -784,6 +784,9 @@ The Certificate Provisioning Service, the other half of this phase:
   the contract finds it complete. The signer the service prefers comes first.
 * **Signers no car would accept are left out**: expired, not `DC=CPS`, or on the curve of the other
   generation of ISO 15118. If none is left, the request is refused.
+* **`OnSignerSkipped` reports each of them**, with its V2G root, the contract and the reason, for every
+  contract anew. `UnsuitableForThisContract` is normal in a service with roots for both generations; the
+  other reasons need somebody to act. A listener that throws is logged and does not cost the contract.
 * **`contractData/signed` still signs under one root**, because its answer has room for one signature. The
   operator has the certificate, and can call it once for each root.
 
