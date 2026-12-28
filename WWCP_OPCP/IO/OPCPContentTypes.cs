@@ -70,27 +70,29 @@ namespace cloud.charging.open.protocols.opcp
         static OPCPContentTypes()
         {
 
-            // Hermod registers a media type it has not seen the first time one is parsed,
-            // so parsing here is what puts these into its lookup - after this, a request or
-            // response naming one of them resolves to the same instance.
-            PKCS10        = Register("application/pkcs10");
-            PKCS7         = Register("application/pkcs7");
-            PKCS7Mime     = Register("application/pkcs7-mime");
-            OCSPRequest   = Register("application/ocsp-request");
-            OCSPResponse  = Register("application/ocsp-response");
+            // Parsing a media type does not register it: Hermod only ever reads its registry
+            // while parsing, so that no peer can grow it. These have to be put there explicitly -
+            // after this, a request or response naming one of them resolves to the same instance.
+            PKCS10        = Register("pkcs10");
+            PKCS7         = Register("pkcs7");
+            PKCS7Mime     = Register("pkcs7-mime");
+            OCSPRequest   = Register("ocsp-request");
+            OCSPResponse  = Register("ocsp-response");
 
         }
 
         #endregion
 
 
-        #region (private, static) Register(MediaType)
+        #region (private, static) Register(MediaSubType)
 
-        private static HTTPContentType Register(String MediaType)
+        /// <summary>
+        /// Register an application/* media type. All of these are binary or base64, so none of
+        /// them has a character set.
+        /// </summary>
+        private static HTTPContentType Register(String MediaSubType)
 
-            => HTTPContentType.TryParse(MediaType, out var contentType)
-                   ? contentType
-                   : throw new InvalidOperationException($"The media type '{MediaType}' could not be registered!");
+            => HTTPContentType.Register("application", MediaSubType, null, null, null);
 
         #endregion
 

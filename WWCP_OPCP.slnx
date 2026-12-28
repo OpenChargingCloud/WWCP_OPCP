@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/libs/">
+    <Project Path="libs/MetrologicalCBOR.NET/MetrologicalCBOR/MetrologicalCBOR.csproj" />
     <Project Path="libs/Styx/Styx/Styx.csproj" />
     <Project Path="libs/Hermod/Hermod/Hermod.csproj" />
   </Folder>

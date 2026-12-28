@@ -7,3 +7,6 @@
 [submodule "libs/Hermod"]
 	path = libs/Hermod
 	url = git@github.com:Vanaheimr/Hermod.git
+[submodule "libs/MetrologicalCBOR.NET"]
+	path = libs/MetrologicalCBOR.NET
+	url = git@github.com:Vanaheimr/MetrologicalCBOR.NET.git

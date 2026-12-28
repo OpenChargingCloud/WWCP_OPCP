@@ -65,7 +65,7 @@ jobs:
         if: runner.os == 'Linux'
         run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git libicu76 libssl3t64 libstdc++6 tzdata
 
-      # Two of the three submodules are pinned by their SSH URL, because that is
+      # Three of the four submodules are pinned by their SSH URL, because that is
       # how they are pushed to. A runner has no key, so the same public
       # repositories are fetched over HTTPS instead — rewritten here rather than
       # in .gitmodules, so that a developer's own clone keeps pushing the way it
@@ -74,7 +74,8 @@ jobs:
         run: git config --global url."https://github.com/".insteadOf "git@github.com:"
 
       # Unlike the Hermod gate, this one *pins* what it builds against: Hermod,
-      # Styx and the specification are submodules, so a breaking change in any
+      # Styx, MetrologicalCBOR.NET (which Styx expects as a sibling directory)
+      # and the specification are submodules, so a breaking change in any
       # of them turns this red only when somebody moves the pointer. Which is
       # also the point of SpecificationDriftTests — moving the OPCP pointer is
       # the only signal that the specification text changed, and that test turns
@@ -87,7 +88,7 @@ jobs:
         with:
           dotnet-version: '11.0.x'
 
-      # Building the test project builds the library and both submodules with
+      # Building the test project builds the library and the other three with
       # it. Their warnings are theirs; ours is the project that compiles with
       # TreatWarningsAsErrors.
       - name: Build
