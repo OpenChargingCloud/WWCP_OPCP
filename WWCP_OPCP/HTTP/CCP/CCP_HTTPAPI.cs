@@ -17,6 +17,8 @@
 
 #region Usings
 
+using System.Diagnostics.CodeAnalysis;
+
 using Newtonsoft.Json.Linq;
 
 using org.GraphDefined.Vanaheimr.Illias;
@@ -151,7 +153,8 @@ namespace cloud.charging.open.protocols.opcp
         public event Func<PCID, EMA_Id, Task>?  OnDefaultContractLost;
 
         /// <summary>
-        /// A contract was filed, and whether it took the place of one already there.
+        /// A contract was filed, and whether its EMAID was there already. That is so for a renewed
+        /// contract, and for one that has been signed under another V2G root as well.
         ///
         /// The webhook service listens for this: a vehicle manufacturer's backend acts on a
         /// contract appearing for one of its cars.
@@ -507,13 +510,16 @@ namespace cloud.charging.open.protocols.opcp
                     var now       = DateTimeOffset.UtcNow;
                     var trusted   = await RootsKnownTo(decoded);
 
-                    // A contract that is over, signed under a V2G root this vehicle has never heard
-                    // of, or written in another generation of ISO 15118 is one it would refuse.
+                    // A contract that is over is one the vehicle would refuse, and so is one that is
+                    // only signed under V2G roots it has never heard of, or written in another
+                    // generation of ISO 15118. Of several signatures it can verify, it gets the one
+                    // that was filed last.
                     var contracts = (isKnown ? await Store.GetByVehicle(decoded.PCID) : []).
-                                        Where(contract => decoded.CanRead(contract.XSDMsgDefNamespace)).
-                                        Where(contract => !HasExpired(contract, now)).
-                                        Where(contract => trusted is null ||
-                                                          trusted.Contains(contract.CpsV2GRootCertificateFingerprint ?? "")).
+                                        Where     (contract  => !HasExpired(contract, now)).
+                                        SelectMany(contract  => contract.SignedAs(signature => decoded.CanRead(signature.XSDMsgDefNamespace) &&
+                                                                                               (trusted is null ||
+                                                                                                trusted.Contains(signature.CpsV2GRootCertificateFingerprint ?? ""))).
+                                                                         Take(1)).
                                         ToArray();
 
                     // What the vehicle asked for first, if it has it; otherwise its default.
@@ -746,30 +752,20 @@ namespace cloud.charging.open.protocols.opcp
                                       HTTPStatusCode.BadRequest,
                                       "Invalid SessionID format, make sure the length is maximum 8 characters and it is represented in HEX binary");
 
-                    var namespaceText    = request.QueryString.GetString("xsdMsgDefNamespace");
-                    var wantedNamespace  = XSD_MsgDefNamespace.TryParse(namespaceText ?? "");
-
-                    if (namespaceText.IsNotNullOrEmpty() && !wantedNamespace.HasValue)
-                        return Refuse(request,
-                                      HTTPStatusCode.BadRequest,
-                                      $"'{namespaceText}' is not a valid ISO 15118 message definition namespace!");
-
-                    var wantedRoot       = request.QueryString.GetString("cpsV2GRootCertificateFingerprint");
+                    if (!TryReadWantedSignature(request, out var isWanted, out response))
+                        return response;
 
                     #endregion
 
-                    // The pool has one signature for each contract. If that is not the one the
-                    // manufacturer needs for this car, there is none.
-                    if (contract is null                                                                     ||
-                        contract.PCID != pcid                                                                ||
-                        (wantedNamespace.HasValue && contract.XSDMsgDefNamespace != wantedNamespace.Value)   ||
-                        (wantedRoot.IsNotNullOrEmpty() &&
-                         !String.Equals(contract.CpsV2GRootCertificateFingerprint, wantedRoot, StringComparison.OrdinalIgnoreCase)))
-                    {
+                    // Signed in no way the manufacturer can use for this car is as good as not there.
+                    contract = contract?.PCID == pcid
+                                   ? contract.SignedAs(isWanted).FirstOrDefault()
+                                   : null;
+
+                    if (contract is null)
                         return Refuse(request,
                                       HTTPStatusCode.NotFound,
                                       "The contract for the given EMAID not found.");
-                    }
 
                     if (!Codec.TryEncodeInstallationResponse(contract.SignedContractDataXML, out var installationResponse, out var encodeError, sessionId))
                         return Refuse(request, HTTPStatusCode.InternalServerError, encodeError);
@@ -866,6 +862,9 @@ namespace cloud.charging.open.protocols.opcp
                                       HTTPStatusCode.Forbidden,
                                       $"The given token is not authorized for the e-mobility provider '{emaId.ProviderId}'!");
 
+                    if (!TryReadWantedSignature(request, out var isWanted, out response))
+                        return response;
+
                     var contract = await Store.Get(emaId);
 
                     // Somebody else's car is answered as not found: the request names no vehicle,
@@ -875,9 +874,16 @@ namespace cloud.charging.open.protocols.opcp
                                       HTTPStatusCode.NotFound,
                                       "The contract for the given EMAID not found.");
 
+                    var signed   = contract.SignedAs(isWanted).ToArray();
+
+                    if (signed.Length == 0)
+                        return Refuse(request,
+                                      HTTPStatusCode.NotFound,
+                                      "The contract for the given EMAID not found.");
+
                     return Respond(request,
                                    HTTPStatusCode.OK,
-                                   WrapContracts([ contract ]));
+                                   WrapContracts(signed));
 
                 }
             );
@@ -905,9 +911,13 @@ namespace cloud.charging.open.protocols.opcp
                     if (!TryAuthorizeFor(request, tokenInfo, pcid, out response))
                         return response;
 
+                    if (!TryReadWantedSignature(request, out var isWanted, out response))
+                        return response;
+
                     return Respond(request,
                                    HTTPStatusCode.OK,
-                                   WrapContracts(await Store.GetByVehicle(pcid)));
+                                   WrapContracts((await Store.GetByVehicle(pcid)).
+                                                     SelectMany(contract => contract.SignedAs(isWanted))));
 
                 }
             );
@@ -1050,6 +1060,41 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
+        #region (private) TryReadWantedSignature(Request, out IsWanted, out Response)
+
+        /// <summary>
+        /// Read which signatures of a contract a request is about: those for one generation of
+        /// ISO 15118, those under one V2G root, or all of them.
+        /// </summary>
+        private Boolean TryReadWantedSignature(HTTPRequest                                         Request,
+                                               [NotNullWhen(true)]  out Func<ContractSignature, Boolean>?  IsWanted,
+                                               [NotNullWhen(false)] out HTTPResponse?              Response)
+        {
+
+            IsWanted  = null;
+            Response  = null;
+
+            var namespaceText    = Request.QueryString.GetString("xsdMsgDefNamespace");
+            var wantedNamespace  = XSD_MsgDefNamespace.TryParse(namespaceText ?? "");
+            var wantedRoot       = Request.QueryString.GetString("cpsV2GRootCertificateFingerprint");
+
+            if (namespaceText.IsNotNullOrEmpty() && !wantedNamespace.HasValue)
+            {
+                Response = Refuse(Request,
+                                  HTTPStatusCode.BadRequest,
+                                  $"'{namespaceText}' is not a valid ISO 15118 message definition namespace!");
+                return false;
+            }
+
+            IsWanted = signature => (!wantedNamespace.HasValue  || signature.XSDMsgDefNamespace == wantedNamespace.Value) &&
+                                    (wantedRoot.IsNullOrEmpty() || signature.IsUnder(wantedRoot));
+
+            return true;
+
+        }
+
+        #endregion
+
         #region (private, static) TryParseSessionId(Text, out SessionId)
 
         /// <summary>
@@ -1121,7 +1166,8 @@ namespace cloud.charging.open.protocols.opcp
         #region (private, static) WrapContracts(Contracts)
 
         /// <summary>
-        /// The shape a lookup answers in.
+        /// The shape a lookup answers in: one entry for each signature, since an entry has room for
+        /// one generation of ISO 15118 and one V2G root.
         /// </summary>
         private static JObject WrapContracts(IEnumerable<SignedContractData> Contracts)
 

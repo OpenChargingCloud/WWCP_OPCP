@@ -127,7 +127,11 @@ The contract pool needs the root pool because it accepts contracts only from a c
 provisioning service (`DC=CPS`) that chains to an admitted V2G root, and gives them only to vehicles
 that chain to the admitted root of a manufacturer. A vehicle that speaks ISO 15118-2 does not send the
 authorities in between, so the pool needs the provisioning certificate pool for those: attach it, or
-hand over its store as `Vehicles`. If you also run the authority
+hand over its store as `Vehicles`.
+
+Not every car knows every V2G root, so a contract may be signed under several of them. File it once for
+each, with the same contract certificate, and every car gets the signature it can verify. Another
+certificate is a renewal and replaces all of them. If you also run the authority
 that issues contract certificates, tell the pool how to revoke them, or a deleted contract stays good:
 `RevokeContractCertificate: CCP_HTTPAPI.RevokedAt(responder)`. Pools only notice revoked certificates
 if they are given a `RevocationCheck`. The webhook service delivers over HTTPS and to addresses on the internet only;

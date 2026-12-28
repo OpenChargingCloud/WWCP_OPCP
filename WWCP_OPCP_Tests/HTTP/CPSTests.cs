@@ -515,6 +515,65 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
         #endregion
 
 
+        #region An_operator_has_its_contract_signed_under_every_root_its_cars_know()
+
+        /// <summary>
+        /// Signing the same contract again under another V2G root adds to what the pool has, and
+        /// does not renew the contract.
+        /// </summary>
+        [Test]
+        public async Task An_operator_has_its_contract_signed_under_every_root_its_cars_know()
+        {
+
+            var elsewhere  = new PnCTestPKI(Name: "Elsewhere");
+            var pool       = new InMemoryContractDataStore();
+            var server     = await HTTPServer.StartNew();
+
+            try
+            {
+
+                _ = new CPS_HTTPAPI(server,
+                                    new InMemoryCpsSignerStore(cpsSigner, elsewhere.IssueCPSSigningCertificate()),
+                                    ContractCertificatePool:  pool,
+                                    AccessTokenValidator:     tokenIssuer);
+
+                var mobilityOperator = new CPS_HTTPClient(
+                                           URL.Parse($"http://127.0.0.1:{server.TCPPort}"),
+                                           TokenFor([ OPCPRole.MO, OPCPRole.MO_ExternalPKI ], null, [ emaId.ProviderId ])
+                                       );
+
+                var contract         = OwnContractData(emaId, vehicle);
+                var roots            = new[] { pki, elsewhere }.Select(each => each.V2GRoot.Certificate.SHA256Fingerprint).ToArray();
+
+                foreach (var root in roots)
+                {
+                    var signed = await mobilityOperator.SignContractData(contract, PCID: pcid, CpsV2GRootCertificateFingerprint: root);
+                    Assert.That(signed.IsSuccess,  Is.True, signed.Error?.ToString());
+                }
+
+                var held             = await pool.Get(emaId);
+
+                Assert.Multiple(() => {
+
+                    Assert.That(held!.ContractCertificate,  Is.EqualTo(contract.ContractCertificate));
+                    Assert.That(held. Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
+                                Is.EquivalentTo(roots));
+
+                    foreach (var signature in held.Signatures)
+                        Assert.That(Read(signature.SignedContractDataXML).ContractCertificate,  Is.EqualTo(contract.ContractCertificate));
+
+                });
+
+            }
+            finally
+            {
+                await server.Stop();
+            }
+
+        }
+
+        #endregion
+
         #region An_operator_without_a_PKI_of_its_own_only_describes_the_contract()
 
         /// <summary>

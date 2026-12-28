@@ -47,6 +47,11 @@ namespace cloud.charging.open.protocols.opcp
     /// </code>
     /// The pool does not sign anything and does not alter what it was given: what the provisioning
     /// service signed is what the vehicle will verify, so it is stored and handed on unchanged.
+    ///
+    /// What a vehicle can verify depends on the V2G roots it knows, so one contract may be signed
+    /// under several of them. The contract is still one: one certificate, one vehicle, one
+    /// default. The properties below describe one of its signatures, which in the pool is the one
+    /// filed last, and <see cref="Signatures"/> has all of them.
     /// </remarks>
     public class SignedContractData
     {
@@ -106,6 +111,11 @@ namespace cloud.charging.open.protocols.opcp
         [Optional]
         public PnCCertificate?      ContractCertificate                { get; }
 
+        /// <summary>
+        /// All signatures of this contract. The first one is the one the properties above describe.
+        /// </summary>
+        public IReadOnlyList<ContractSignature>  Signatures            { get; }
+
         #endregion
 
         #region Constructor(s)
@@ -121,6 +131,7 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="CpsV2GRootCertificateFingerprint">The V2G root the signer anchors to.</param>
         /// <param name="IsDefault">Whether this is the contract to install by default.</param>
         /// <param name="ContractCertificate">The contract certificate, once the pool has read it.</param>
+        /// <param name="OtherSignatures">What else the same contract certificate was signed as.</param>
         public SignedContractData(EMA_Id                EMAId,
                                   PCID                  PCID,
                                   Byte[]                SignedContractDataXML,
@@ -128,7 +139,8 @@ namespace cloud.charging.open.protocols.opcp
                                   String?               Metadata                           = null,
                                   String?               CpsV2GRootCertificateFingerprint   = null,
                                   Boolean               IsDefault                          = false,
-                                  PnCCertificate?       ContractCertificate                = null)
+                                  PnCCertificate?       ContractCertificate                = null,
+                                  IEnumerable<ContractSignature>?  OtherSignatures         = null)
         {
 
             this.EMAId                             = EMAId;
@@ -139,6 +151,16 @@ namespace cloud.charging.open.protocols.opcp
             this.CpsV2GRootCertificateFingerprint  = CpsV2GRootCertificateFingerprint;
             this.IsDefault                         = IsDefault;
             this.ContractCertificate               = ContractCertificate;
+
+            this.Signatures                        = [
+                                                         new ContractSignature(
+                                                             this.SignedContractDataXML,
+                                                             this.XSDMsgDefNamespace,
+                                                             this.CpsV2GRootCertificateFingerprint,
+                                                             this.Metadata
+                                                         ),
+                                                         .. OtherSignatures ?? []
+                                                     ];
 
         }
 
@@ -164,7 +186,67 @@ namespace cloud.charging.open.protocols.opcp
                     Metadata,
                     CpsV2GRootCertificateFingerprint ?? this.CpsV2GRootCertificateFingerprint,
                     IsDefault                        ?? this.IsDefault,
-                    ContractCertificate              ?? this.ContractCertificate);
+                    ContractCertificate              ?? this.ContractCertificate,
+                    Signatures.Skip(1));
+
+        #endregion
+
+        #region SignedAs(Fits)
+
+        /// <summary>
+        /// This contract once for each of its signatures that fits, with that signature as the one
+        /// its properties describe. The one filed last comes first.
+        /// </summary>
+        /// <param name="Fits">Whether a signature will do.</param>
+        public IEnumerable<SignedContractData> SignedAs(Func<ContractSignature, Boolean> Fits)
+
+            => Signatures.
+                   Where (Fits).
+                   Select(signature => new SignedContractData(
+                                           EMAId,
+                                           PCID,
+                                           signature.SignedContractDataXML,
+                                           signature.XSDMsgDefNamespace,
+                                           signature.Metadata,
+                                           signature.CpsV2GRootCertificateFingerprint,
+                                           IsDefault,
+                                           ContractCertificate,
+                                           Signatures.Where(other => !ReferenceEquals(other, signature))
+                                       ));
+
+        #endregion
+
+        #region KeepingSignaturesOf(Previous)
+
+        /// <summary>
+        /// This contract, together with what the given one was signed as and this one is not.
+        /// </summary>
+        /// <param name="Previous">What the pool has under the same EMAID.</param>
+        /// <remarks>
+        /// Only while both are about the same contract certificate. Another certificate is a
+        /// renewal, and the signatures of the one before go with it: they would hand a vehicle a
+        /// contract that has been replaced and may have been revoked.
+        /// </remarks>
+        public SignedContractData KeepingSignaturesOf(SignedContractData? Previous)
+
+            => Previous is null            ||
+               ContractCertificate is null ||
+               Previous.ContractCertificate != ContractCertificate
+
+                   ? this
+
+                   : new (EMAId,
+                          PCID,
+                          SignedContractDataXML,
+                          XSDMsgDefNamespace,
+                          Metadata,
+                          CpsV2GRootCertificateFingerprint,
+                          IsDefault,
+                          ContractCertificate,
+                          [
+                              .. Signatures.Skip(1),
+                              .. Previous.Signatures.Where(theirs => !Signatures.Any(ours => ours.IsForTheSameVehiclesAs(theirs)))
+                          ]);
 
         #endregion
 

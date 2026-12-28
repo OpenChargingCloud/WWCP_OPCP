@@ -290,6 +290,7 @@ honor and the **clients** must expose:
 | Hubject signs `SignedInfo` in the schema of XMLDSig alone, as ISO 15118 says; cbexigen and what is built upon it use the schema of the message | verify both, sign the former |
 | The answer "no contract" of ISO 15118-2 still needs certificates and keys (`ccp.v1.json`, 404) | one zero byte each, exactly as in the example |
 | ISO 15118-2 wants `DC=OEM` in a provisioning certificate ([V2G2-894]); the one in Hubject's example of a request (`ccp.v1.json`, `signedContractData`) has no domain component | not required: only the roots of manufacturers are looked at, and what a certificate is for follows from those |
+| Lookups may name a V2G root and a generation of ISO 15118 (`ccp.v1.json`), so a contract can have several signatures, but nothing says what filing another one does; `04_contract-certificate-pool.md` only has an update overwrite the certificate | the same contract certificate gains a signature, another one replaces them all; a lookup has one entry for each signature |
 | ISO 15118-2 has the certificate validated "including the chain from the same field", but the field holds one certificate | the authorities above it come from the provisioning certificate pool |
 
 ### 5.5 PKI / crypto layer (BouncyCastle where .NET can't)
@@ -713,8 +714,8 @@ The Certificate Provisioning Service, the other half of this phase:
   car gets an exception and not 32 bytes of nonsense.
 * **A car gets only what it can verify.** It names the V2G roots it trusts, as issuer and serial
   number, and contracts signed under others are not offered to it. `provideSignedContractData` honours
-  `cpsV2GRootCertificateFingerprint` and `xsdMsgDefNamespace`. *Still open:* the pool keeps one
-  signature for each contract, so a contract signed under two roots is only known under the last.
+  `cpsV2GRootCertificateFingerprint` and `xsdMsgDefNamespace`. The pool kept only the last signature of
+  each contract until Phase 13.
 * **A session gets its identification back**, in answers and in refusals.
 * **A contract a manufacturer collects counts as delivered** and raises
   `mo.contract.delivered.to.oem`, as one a car collects does.
@@ -757,6 +758,22 @@ The Certificate Provisioning Service, the other half of this phase:
   gives up after five. Revoked is refused. Unknown is refused as well, unless the vehicle was published
   with this very certificate: then the provisioning certificate pool did find out.
 * **The test container is signed too**, so that a pool without the real codec does the same.
+
+**Phase 13 — done: a contract may be signed under several V2G roots.**
+
+* **A contract is its certificate, and has signatures.** `SignedContractData.Signatures` has one for each
+  V2G root and generation of ISO 15118, the one filed last in front. A vehicle gets the first it can
+  verify. There is still one contract: one default, one revocation, one event when it is deleted.
+* **Another certificate is a renewal**, and takes the signatures of the one before with it. A car that
+  knows only a root the renewed contract is not signed under yet gets nothing in the meantime, which is
+  better than a contract that has been replaced and perhaps revoked.
+* **The store decides**, not its callers: `SignedContractData.KeepingSignaturesOf(...)` under the lock of
+  the store, so that signatures filed at once are all kept. A store of your own has to call it as well.
+* **`lookupContract` and the contracts of a vehicle** honour `xsdMsgDefNamespace` and
+  `cpsV2GRootCertificateFingerprint`, which they ignored, and list a contract once for each signature.
+* *Still open:* `generate/signedContractData` issues a new certificate with every call, so calling it for
+  a second root renews the contract instead of adding to it. The two generations of ISO 15118 need
+  certificates on different curves, so a contract for both of them still needs two EMAIDs.
 
 ## 9. Decisions taken (overridable)
 

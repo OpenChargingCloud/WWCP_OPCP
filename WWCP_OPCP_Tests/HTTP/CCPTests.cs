@@ -856,6 +856,232 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
         #endregion
 
+        #region A_contract_signed_under_two_roots_serves_the_cars_of_both()
+
+        /// <summary>
+        /// The same contract, signed under two V2G roots. Every car gets the signature it can
+        /// verify, whichever of them was filed last.
+        /// </summary>
+        [TestCase(true)]
+        [TestCase(false)]
+        public async Task A_contract_signed_under_two_roots_serves_the_cars_of_both(Boolean HereFirst)
+        {
+
+            var elsewhere  = await AnotherV2GRoot();
+            var here       = NewContract(emaId, vehicle);
+            var there      = AlsoSignedBy(elsewhere.IssueCPSSigningCertificate(), here);
+
+            foreach (var contract in HereFirst ? new[] { here, there } : [ there, here ])
+            {
+                var filed = await Signer().AddSignedContractData(contract);
+                Assert.That(filed.IsSuccess,  Is.True, filed.Error?.ToString());
+            }
+
+            var hereRoot   = pki.      V2GRoot.Certificate;
+            var thereRoot  = elsewhere.V2GRoot.Certificate;
+
+            var (hereSigner,  hereContract)   = await WhatACarGets(hereRoot);
+            var (thereSigner, thereContract)  = await WhatACarGets(thereRoot);
+            var (bothSigner,  _)              = await WhatACarGets(hereRoot, thereRoot);
+
+            Assert.Multiple(async () => {
+
+                Assert.That(hereSigner,      Is.EqualTo(hereRoot. SHA256Fingerprint));
+                Assert.That(thereSigner,     Is.EqualTo(thereRoot.SHA256Fingerprint));
+                Assert.That(bothSigner,      Is.EqualTo((HereFirst ? thereRoot : hereRoot).SHA256Fingerprint), "The one filed last.");
+
+                Assert.That(thereContract,   Is.EqualTo(hereContract),  "It is one contract.");
+                Assert.That(await ccpAPI.Store.GetByVehicle(pcid),  Has.Exactly(1).Items);
+
+            });
+
+        }
+
+        #endregion
+
+        #region A_renewed_contract_leaves_nothing_of_the_one_before()
+
+        /// <summary>
+        /// Another certificate is another contract key. A car that could only verify the old
+        /// signature gets nothing until the new contract is signed for it as well, rather than a
+        /// contract that has been replaced.
+        /// </summary>
+        [Test]
+        public async Task A_renewed_contract_leaves_nothing_of_the_one_before()
+        {
+
+            var elsewhere  = await AnotherV2GRoot();
+            var signer     = elsewhere.IssueCPSSigningCertificate();
+            var old        = NewContract(emaId, vehicle);
+            var renewed    = NewContract(emaId, vehicle);
+
+            await Signer().AddSignedContractData(old);
+            await Signer().AddSignedContractData(AlsoSignedBy(signer, old));
+            await Signer().AddSignedContractData(renewed);
+
+            var (nobody, _)          = await WhatACarGets(elsewhere.V2GRoot.Certificate);
+
+            await Signer().AddSignedContractData(AlsoSignedBy(signer, renewed));
+
+            var (somebody, contract) = await WhatACarGets(elsewhere.V2GRoot.Certificate);
+
+            Assert.Multiple(() => {
+                Assert.That(nobody,    Is.Null);
+                Assert.That(somebody,  Is.EqualTo(elsewhere.V2GRoot.Certificate.SHA256Fingerprint));
+                Assert.That(contract,  Is.EqualTo(renewed.ContractCertificate!.SHA256Fingerprint));
+            });
+
+        }
+
+        #endregion
+
+        #region Signing_again_under_the_same_root_replaces_only_that_signature()
+
+        [Test]
+        public async Task Signing_again_under_the_same_root_replaces_only_that_signature()
+        {
+
+            var elsewhere  = await AnotherV2GRoot();
+            var contract   = NewContract(emaId, vehicle);
+
+            await Signer().AddSignedContractData(contract);
+            await Signer().AddSignedContractData(AlsoSignedBy(elsewhere.IssueCPSSigningCertificate(), contract));
+
+            var again      = AlsoSignedBy(pki.IssueCPSSigningCertificate("The next signer"), contract);
+            await Signer().AddSignedContractData(again);
+
+            var held       = await ccpAPI.Store.Get(emaId);
+
+            Assert.Multiple(() => {
+                Assert.That(held!.Signatures,                        Has.Exactly(2).Items);
+                Assert.That(held. Signatures[0].SignedContractDataXML,  Is.EqualTo(again.SignedContractDataXML));
+                Assert.That(held. Signatures[1].IsUnder(elsewhere.V2GRoot.Certificate.SHA256Fingerprint),  Is.True);
+                Assert.That(held. IsDefault,                         Is.True);
+            });
+
+        }
+
+        #endregion
+
+        #region Signatures_filed_at_once_are_all_kept()
+
+        [Test]
+        public async Task Signatures_filed_at_once_are_all_kept()
+        {
+
+            var contract  = NewContract(emaId, vehicle);
+            var roots     = Enumerable.Range(0, 32).Select(number => $"{number:X64}").ToArray();
+            var store     = new InMemoryContractDataStore();
+
+            await Task.WhenAll(roots.Select(root => Task.Run(() => store.Add(contract.With(CpsV2GRootCertificateFingerprint: root)))));
+
+            Assert.That((await store.Get(emaId))!.Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
+                        Is.EquivalentTo(roots));
+
+        }
+
+        #endregion
+
+        #region A_contract_is_listed_once_for_each_root_it_is_signed_under()
+
+        /// <summary>
+        /// An entry has room for one V2G root, and whoever asks may name the one of interest.
+        /// </summary>
+        [Test]
+        public async Task A_contract_is_listed_once_for_each_root_it_is_signed_under()
+        {
+
+            var elsewhere  = await AnotherV2GRoot();
+            var contract   = NewContract(emaId, vehicle);
+            var here       = pki.      V2GRoot.Certificate.SHA256Fingerprint;
+            var there      = elsewhere.V2GRoot.Certificate.SHA256Fingerprint;
+
+            await Signer().AddSignedContractData(contract);
+            await Signer().AddSignedContractData(AlsoSignedBy(elsewhere.IssueCPSSigningCertificate(), contract));
+
+            static IEnumerable<String?> RootsOf(OPCPResponse<IEnumerable<JObject>> Response)
+                => Response.Data!.Select(entry => entry.Value<String>("cpsV2GRootCertificateFingerprint"));
+
+            var operators  = MobilityOperator();
+            var maker      = Manufacturer();
+
+            var looked     = await operators.LookupContract(emaId);
+            var lookedOne  = await operators.LookupContract(emaId, CpsV2GRootCertificateFingerprint: here.ToLowerInvariant());
+            var lookedNone = await operators.LookupContract(emaId, CpsV2GRootCertificateFingerprint: pki.OEMRoot.Certificate.SHA256Fingerprint);
+            var lookedIso  = await operators.LookupContract(emaId, XSDMsgDefNamespace: XSD_MsgDefNamespace.ISO15118_20);
+
+            var listed     = await maker.GetContracts(pcid);
+            var listedIso  = await maker.GetContracts(pcid, XSD_MsgDefNamespace.ISO15118_20);
+
+            var collected  = await maker.ProvideSignedContractData(emaId, pcid, CpsV2GRootCertificateFingerprint: here);
+            var other      = await maker.ProvideSignedContractData(emaId, pcid, CpsV2GRootCertificateFingerprint: there);
+
+            Assert.Multiple(() => {
+
+                Assert.That(RootsOf(looked),            Is.EqualTo(new[] { there, here }));
+                Assert.That(RootsOf(lookedOne),         Is.EqualTo(new[] { here }));
+                Assert.That(lookedNone.HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.NotFound));
+                Assert.That(lookedIso. HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.NotFound));
+
+                Assert.That(RootsOf(listed),            Is.EqualTo(new[] { there, here }));
+                Assert.That(listed.Data!.Select(entry => entry.Value<Boolean>("defaultContract")),  Is.All.True);
+                Assert.That(listedIso.IsSuccess,        Is.True);
+                Assert.That(listedIso.Data,             Is.Empty);
+
+                Assert.That(collected.Data!.CpsV2GRootCertificateFingerprint,  Is.EqualTo(here));
+                Assert.That(other.    Data!.CpsV2GRootCertificateFingerprint,  Is.EqualTo(there));
+
+            });
+
+        }
+
+        #endregion
+
+        #region Deleting_a_contract_deletes_all_of_its_signatures()
+
+        [Test]
+        public async Task Deleting_a_contract_deletes_all_of_its_signatures()
+        {
+
+            var elsewhere  = await AnotherV2GRoot();
+            var contract   = NewContract(emaId, vehicle);
+            var removed    = 0;
+
+            await Signer().AddSignedContractData(contract);
+            await Signer().AddSignedContractData(AlsoSignedBy(elsewhere.IssueCPSSigningCertificate(), contract));
+
+            Task OnRemoved(SignedContractData Gone)
+            {
+                removed++;
+                return Task.CompletedTask;
+            }
+
+            ccpAPI.OnContractRemoved += OnRemoved;
+
+            try
+            {
+
+                var deleted      = await MobilityOperator().DeleteSignedContractData(emaId);
+                var (here,  _)   = await WhatACarGets(pki.      V2GRoot.Certificate);
+                var (there, _)   = await WhatACarGets(elsewhere.V2GRoot.Certificate);
+
+                Assert.Multiple(() => {
+                    Assert.That(deleted.IsSuccess,  Is.True, deleted.Error?.ToString());
+                    Assert.That(removed,            Is.EqualTo(1), "One contract, however often it was signed.");
+                    Assert.That(here,               Is.Null);
+                    Assert.That(there,              Is.Null);
+                });
+
+            }
+            finally
+            {
+                ccpAPI.OnContractRemoved -= OnRemoved;
+            }
+
+        }
+
+        #endregion
+
         #region A_root_is_recognized_however_its_name_is_written()
 
         [Test]
@@ -1448,6 +1674,82 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                        keyPair,
                        pki.OEMSubCA2
                    );
+
+        }
+
+        #endregion
+
+        #region (private) AnotherV2GRoot(), AlsoSignedBy(Signer, Contract), WhatACarGets(Roots)
+
+        /// <summary>
+        /// A second V2G root, admitted like the first one.
+        /// </summary>
+        private async Task<PnCTestPKI> AnotherV2GRoot()
+        {
+
+            var elsewhere = new PnCTestPKI(Name: "Elsewhere");
+
+            await rcpAPI.Store.Add(new RootCertificate(RootCertificateType.V2G, elsewhere.V2GRoot.Certificate));
+
+            return elsewhere;
+
+        }
+
+        /// <summary>
+        /// The very same contract, signed by somebody else.
+        /// </summary>
+        private static SignedContractData AlsoSignedBy(IssuedCertificate   Signer,
+                                                       SignedContractData  Contract)
+        {
+
+            Assert.That(new TestContractDataCodec().TryReadSignedContractData(Contract.SignedContractDataXML, out var data, out var why),
+                        Is.True, why);
+
+            return new SignedContractData(
+                       Contract.EMAId,
+                       Contract.PCID,
+                       TestContractDataCodec.SignContractData(
+                           data!,
+                           Contract.EMAId,
+                           Contract.PCID,
+                           Signer.Certificate,
+                           Signer.PrivateKey,
+                           Signer.SubCAs
+                       ),
+                       Contract.XSDMsgDefNamespace
+                   );
+
+        }
+
+        /// <summary>
+        /// Plug in a car that trusts the given V2G roots, and look into what it gets: the root its
+        /// signer really chains to, and the contract certificate. Null when it gets nothing.
+        /// </summary>
+        private async Task<(String? SignedUnder, String? ContractCertificate)> WhatACarGets(params PnCCertificate[] Roots)
+        {
+
+            var answer    = await ChargePointOperator().GetSignedContractData(
+                                TestContractDataCodec.EncodeInstallationRequest(vehicle, Roots.Select(V2GRootCertificateId.From))
+                            );
+
+            if (answer.Data?.Installed != true)
+                return (null, null);
+
+            var codec     = new TestContractDataCodec();
+            var signed    = Convert.FromBase64String(
+                                JObject.Parse(Encoding.UTF8.GetString(answer.Data.CertificateInstallationRes)).
+                                        Value<String>("signedContractData")!
+                            );
+
+            Assert.That(codec.TryReadSigner            (signed, out var signer, out var subCAs, out var noSigner),  Is.True, noSigner);
+            Assert.That(codec.TryReadSignedContractData(signed, out var data,                   out var noData),    Is.True, noData);
+
+            var validation = PnCChainValidator.ValidateContractDataSigner(signer!, subCAs!, Roots);
+
+            Assert.That(validation.IsValid,  Is.True, validation.Reason);
+            Assert.That(answer.Data.CpsV2GRootCertificateFingerprint,  Is.EqualTo(validation.Anchor!.SHA256Fingerprint));
+
+            return (validation.Anchor.SHA256Fingerprint, data!.ContractCertificate.SHA256Fingerprint);
 
         }
 

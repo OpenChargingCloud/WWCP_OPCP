@@ -315,16 +315,10 @@ namespace cloud.charging.open.protocols.opcp
                                                                                CancellationToken     CancellationToken                  = default)
         {
 
-            var queryString = QueryString.Empty;
+            var queryString = SignatureQuery(XSDMsgDefNamespace, CpsV2GRootCertificateFingerprint);
 
             if (SessionId.IsNotNullOrEmpty())
                 queryString = queryString.Add("sessionID", SessionId!);
-
-            if (XSDMsgDefNamespace.HasValue)
-                queryString = queryString.Add("xsdMsgDefNamespace", XSDMsgDefNamespace.Value.ToString());
-
-            if (CpsV2GRootCertificateFingerprint.IsNotNullOrEmpty())
-                queryString = queryString.Add("cpsV2GRootCertificateFingerprint", CpsV2GRootCertificateFingerprint!);
 
             return Query<InstalledContract>(
                        HTTPMethod.GET,
@@ -368,17 +362,22 @@ namespace cloud.charging.open.protocols.opcp
         #region LookupContract(EMAId, ...)
 
         /// <summary>
-        /// Ask what the pool holds for one contract.
+        /// Ask what the pool holds for one contract: one entry for each way it is signed.
         /// </summary>
         /// <param name="EMAId">The contract.</param>
+        /// <param name="XSDMsgDefNamespace">An optional ISO 15118 generation it has to be for.</param>
+        /// <param name="CpsV2GRootCertificateFingerprint">An optional V2G root it has to be signed under.</param>
         /// <param name="EventTrackingId">An optional event tracking identification.</param>
         /// <param name="CancellationToken">An optional token to cancel this request.</param>
-        public Task<OPCPResponse<IEnumerable<JObject>>> LookupContract(EMA_Id              EMAId,
-                                                                       EventTracking_Id?   EventTrackingId     = null,
-                                                                       CancellationToken   CancellationToken   = default)
+        public Task<OPCPResponse<IEnumerable<JObject>>> LookupContract(EMA_Id                EMAId,
+                                                                       XSD_MsgDefNamespace?  XSDMsgDefNamespace                 = null,
+                                                                       String?               CpsV2GRootCertificateFingerprint   = null,
+                                                                       EventTracking_Id?     EventTrackingId                    = null,
+                                                                       CancellationToken     CancellationToken                  = default)
 
             => QueryContracts(
                    PathOf($"{URLPrefix}/lookupContract/{EMAId}"),
+                   SignatureQuery(XSDMsgDefNamespace, CpsV2GRootCertificateFingerprint),
                    EventTrackingId,
                    CancellationToken
                );
@@ -388,17 +387,20 @@ namespace cloud.charging.open.protocols.opcp
         #region GetContracts(PCID, ...)
 
         /// <summary>
-        /// Ask what contracts a vehicle has.
+        /// Ask what contracts a vehicle has: one entry for each way each of them is signed.
         /// </summary>
         /// <param name="PCID">The vehicle.</param>
+        /// <param name="XSDMsgDefNamespace">An optional ISO 15118 generation they have to be for.</param>
         /// <param name="EventTrackingId">An optional event tracking identification.</param>
         /// <param name="CancellationToken">An optional token to cancel this request.</param>
-        public Task<OPCPResponse<IEnumerable<JObject>>> GetContracts(PCID                PCID,
-                                                                     EventTracking_Id?   EventTrackingId     = null,
-                                                                     CancellationToken   CancellationToken   = default)
+        public Task<OPCPResponse<IEnumerable<JObject>>> GetContracts(PCID                  PCID,
+                                                                     XSD_MsgDefNamespace?  XSDMsgDefNamespace   = null,
+                                                                     EventTracking_Id?     EventTrackingId      = null,
+                                                                     CancellationToken     CancellationToken    = default)
 
             => QueryContracts(
                    PathOf($"{URLPrefix}/signedContractData/{PCID}"),
+                   SignatureQuery(XSDMsgDefNamespace, null),
                    EventTrackingId,
                    CancellationToken
                );
@@ -406,9 +408,33 @@ namespace cloud.charging.open.protocols.opcp
         #endregion
 
 
-        #region (private) QueryContracts(Path, EventTrackingId, CancellationToken)
+        #region (private, static) SignatureQuery(XSDMsgDefNamespace, CpsV2GRootCertificateFingerprint)
+
+        /// <summary>
+        /// Which signatures of a contract a request is about.
+        /// </summary>
+        private static QueryString SignatureQuery(XSD_MsgDefNamespace?  XSDMsgDefNamespace,
+                                                  String?               CpsV2GRootCertificateFingerprint)
+        {
+
+            var queryString = QueryString.Empty;
+
+            if (XSDMsgDefNamespace.HasValue)
+                queryString = queryString.Add("xsdMsgDefNamespace", XSDMsgDefNamespace.Value.ToString());
+
+            if (CpsV2GRootCertificateFingerprint.IsNotNullOrEmpty())
+                queryString = queryString.Add("cpsV2GRootCertificateFingerprint", CpsV2GRootCertificateFingerprint!);
+
+            return queryString;
+
+        }
+
+        #endregion
+
+        #region (private) QueryContracts(Path, QueryString, EventTrackingId, CancellationToken)
 
         private Task<OPCPResponse<IEnumerable<JObject>>> QueryContracts(HTTPPath           Path,
+                                                                        QueryString        QueryString,
                                                                         EventTracking_Id?  EventTrackingId,
                                                                         CancellationToken  CancellationToken)
 
@@ -426,6 +452,7 @@ namespace cloud.charging.open.protocols.opcp
                        return true;
 
                    },
+                   QueryString:        QueryString,
                    EventTrackingId:    EventTrackingId,
                    CancellationToken:  CancellationToken
                );

@@ -28,7 +28,10 @@ namespace cloud.charging.open.protocols.opcp
     /// What happened when a contract was filed.
     /// </summary>
     /// <param name="Contract">The contract as the pool now holds it.</param>
-    /// <param name="Replaced">Whether it took the place of one already there.</param>
+    /// <param name="Replaced">
+    /// Whether the EMAID was there already: with another certificate, or with this one and a
+    /// signature more or less.
+    /// </param>
     public sealed record ContractDataStored(SignedContractData  Contract,
                                             Boolean             Replaced);
 
@@ -40,7 +43,9 @@ namespace cloud.charging.open.protocols.opcp
     {
 
         /// <summary>
-        /// Store a contract, replacing whatever the same vehicle had under the same EMAID.
+        /// Store a contract, replacing whatever the same vehicle had under the same EMAID - except
+        /// for what the same contract certificate was signed as for other vehicles, which is kept
+        /// (see <see cref="SignedContractData.KeepingSignaturesOf"/>).
         /// </summary>
         /// <param name="ContractData">Signed contract data.</param>
         /// <returns>
@@ -143,7 +148,8 @@ namespace cloud.charging.open.protocols.opcp
         #region Add           (ContractData)
 
         /// <summary>
-        /// Store a contract, replacing whatever the same vehicle had under the same EMAID.
+        /// Store a contract, replacing whatever the same vehicle had under the same EMAID, except
+        /// for the other signatures of the same contract certificate.
         /// </summary>
         /// <param name="ContractData">Signed contract data.</param>
         /// <returns>What was stored, or null when the EMAID already belongs to another vehicle.</returns>
@@ -163,7 +169,7 @@ namespace cloud.charging.open.protocols.opcp
                 var isDefault = previous?.IsDefault
                                     ?? !contracts.Values.Any(contract => contract.PCID == ContractData.PCID);
 
-                var stored    = ContractData.With(IsDefault: isDefault);
+                var stored    = ContractData.With(IsDefault: isDefault).KeepingSignaturesOf(previous);
 
                 contracts[ContractData.EMAId] = stored;
 
