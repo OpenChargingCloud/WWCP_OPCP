@@ -42,6 +42,7 @@ docs/                 implementation plan
 libs/OPCP             the specification, as a submodule — read, never vendored
 libs/Hermod           HTTP client/server stack, TLS, and its BouncyCastle PKI factory
 libs/Styx             Illias: JSON, identifiers, the parse/serialize idiom
+libs/MetrologicalCBOR.NET   CBOR for Styx, which expects it as a sibling directory
 ```
 
 The specification is a submodule rather than a copy, and a test reads it on every run: OPCP ships no
@@ -98,10 +99,14 @@ var server  = await HTTPServer.StartNew(IPPort.Parse(8080));
 
 var rcp     = new RCP_HTTPAPI(server, AccessTokenValidator: validator);
 var pcp     = new PCP_HTTPAPI(server, rcp.Store, AccessTokenValidator: validator);
-var ccp     = new CCP_HTTPAPI(server, AccessTokenValidator: validator);
+var ccp     = new CCP_HTTPAPI(server, rcp.Store, AccessTokenValidator: validator);
 
 ccp.AttachTo(pcp);   // a vehicle that loses its certificate loses its contracts
 ```
+
+The contract pool needs the root pool because it accepts contracts only from a signer that chains to
+an admitted V2G root. The webhook service delivers over HTTPS and to addresses on the internet only;
+for partners on your own machine, give it a `WebhookDeliveryService(AllowInsecureTargets: true)`.
 
 An `OPCPClientLogger` can be attached to any client. It elides bearer tokens, signing secrets and
 the OAuth2 client secret before anything is written, and leaves bodies out entirely unless asked.

@@ -245,7 +245,7 @@ namespace cloud.charging.open.protocols.opcp.Tests
 
             #region ⑨ The manufacturer collects the same contract over its own channel - and the car opens it
 
-            var collected    = await new CCP_HTTPClient(baseURL, TokenFor(OPCPRole.OEM)).
+            var collected    = await new CCP_HTTPClient(baseURL, TokenFor([ OPCPRole.OEM ], [ wmi ])).
                                          ProvideSignedContractData(emaId, pcid);
 
             Assert.That(collected.IsSuccess,  Is.True, $"Collection: {collected.Error}");
@@ -277,7 +277,7 @@ namespace cloud.charging.open.protocols.opcp.Tests
 
             #region ⑩ The driver switches to the other contract
 
-            var switched  = await new CCP_HTTPClient(baseURL, TokenFor(OPCPRole.OEM)).SetDefaultContract(pcid, emaId2);
+            var switched  = await new CCP_HTTPClient(baseURL, TokenFor([ OPCPRole.OEM ], [ wmi ])).SetDefaultContract(pcid, emaId2);
 
             Assert.That(switched.IsSuccess,  Is.True, $"Switch: {switched.Error}");
 
@@ -292,11 +292,11 @@ namespace cloud.charging.open.protocols.opcp.Tests
 
             #region ⑪ The car is sold, and everything written for it goes away
 
-            var contractsBefore = await new CCP_HTTPClient(baseURL, TokenFor(OPCPRole.OEM)).GetContracts(pcid);
+            var contractsBefore = await new CCP_HTTPClient(baseURL, TokenFor([ OPCPRole.OEM ], [ wmi ])).GetContracts(pcid);
 
             await manufacturer.DeleteOEMProvCert(pcid);
 
-            var contractsAfter  = await new CCP_HTTPClient(baseURL, TokenFor(OPCPRole.OEM)).GetContracts(pcid);
+            var contractsAfter  = await new CCP_HTTPClient(baseURL, TokenFor([ OPCPRole.OEM ], [ wmi ])).GetContracts(pcid);
             var stillKnown      = await mobilityOperator.LookupVehicle(pcid);
 
             Assert.Multiple(() => {

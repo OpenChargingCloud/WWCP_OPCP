@@ -210,6 +210,67 @@ namespace cloud.charging.open.protocols.opcp
         #endregion
 
 
+        #region (protected) TryAuthorizeFor(Request, TokenInfo, PCID | EMAId, out Response)
+
+        /// <summary>
+        /// Check that the caller may act for the manufacturer of the given vehicle.
+        /// </summary>
+        /// <param name="Request">An HTTP request.</param>
+        /// <param name="TokenInfo">What the token says its holder may do.</param>
+        /// <param name="PCID">A vehicle.</param>
+        /// <param name="Response">The refusal to send back, when there is one.</param>
+        /// <remarks>
+        /// A role says what kind of participant is asking, not whose cars it may ask about. Every
+        /// operation on one particular vehicle needs both checks.
+        /// </remarks>
+        protected Boolean TryAuthorizeFor(HTTPRequest                             Request,
+                                          OPCPTokenInfo                           TokenInfo,
+                                          PCID                                    PCID,
+                                          [NotNullWhen(false)] out HTTPResponse?  Response)
+        {
+
+            Response = null;
+
+            if (AccessTokenValidator is null || TokenInfo.MayActFor(PCID))
+                return true;
+
+            Response = Refuse(Request,
+                              HTTPStatusCode.Forbidden,
+                              $"The given token is not authorized for the World Manufacturer Identifier '{PCID.WMI}'!");
+
+            return false;
+
+        }
+
+        /// <summary>
+        /// Check that the caller may act for the e-mobility provider of the given contract.
+        /// </summary>
+        /// <param name="Request">An HTTP request.</param>
+        /// <param name="TokenInfo">What the token says its holder may do.</param>
+        /// <param name="EMAId">A contract.</param>
+        /// <param name="Response">The refusal to send back, when there is one.</param>
+        protected Boolean TryAuthorizeFor(HTTPRequest                             Request,
+                                          OPCPTokenInfo                           TokenInfo,
+                                          EMA_Id                                  EMAId,
+                                          [NotNullWhen(false)] out HTTPResponse?  Response)
+        {
+
+            Response = null;
+
+            if (AccessTokenValidator is null || TokenInfo.MayActFor(EMAId))
+                return true;
+
+            Response = Refuse(Request,
+                              HTTPStatusCode.Forbidden,
+                              $"The given token is not authorized for the e-mobility provider '{EMAId.ProviderId}'!");
+
+            return false;
+
+        }
+
+        #endregion
+
+
         #region (protected) Respond(Request, HTTPStatusCode, JSON = null)
 
         /// <summary>

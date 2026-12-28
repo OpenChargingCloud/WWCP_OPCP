@@ -93,11 +93,32 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="PCID">The vehicle it is for, when the operator named one.</param>
         /// <param name="SignerCertificate">The certificate the signature is made under.</param>
         /// <param name="SigningKey">The key to sign with.</param>
-        Byte[] SignContractData(ContractData            ContractData,
-                                EMA_Id                  EMAId,
-                                PCID?                   PCID,
-                                PnCCertificate          SignerCertificate,
-                                AsymmetricKeyParameter  SigningKey);
+        /// <param name="SignerSubCAs">
+        /// The intermediates between the signer and its V2G root. They travel with the signature,
+        /// because whoever verifies it knows the root and nothing in between.
+        /// </param>
+        Byte[] SignContractData(ContractData                  ContractData,
+                                EMA_Id                        EMAId,
+                                PCID?                         PCID,
+                                PnCCertificate                SignerCertificate,
+                                AsymmetricKeyParameter        SigningKey,
+                                IEnumerable<PnCCertificate>?  SignerSubCAs   = null);
+
+        /// <summary>
+        /// Verify the signature of signed contract data, and say who made it.
+        ///
+        /// That a signature is genuine says nothing about whether its maker is anybody: anyone can
+        /// sign anything with a certificate of their own. The contract certificate pool validates
+        /// the certificate returned here against the V2G roots before it stores a contract.
+        /// </summary>
+        /// <param name="SignedContractData">The signed contract data.</param>
+        /// <param name="SignerCertificate">The certificate the signature was verified under.</param>
+        /// <param name="SignerSubCAs">The intermediates that came with it.</param>
+        /// <param name="ErrorResponse">Why the signature is not acceptable.</param>
+        Boolean TryReadSigner(Byte[]                                   SignedContractData,
+                              [NotNullWhen(true)]  out PnCCertificate? SignerCertificate,
+                              out IEnumerable<PnCCertificate>          SignerSubCAs,
+                              [NotNullWhen(false)] out String?         ErrorResponse);
 
         /// <summary>
         /// Turn what the contract provisioning service signed into what goes back to the vehicle.

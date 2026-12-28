@@ -17,6 +17,11 @@
 
 #region Usings
 
+using System.Security.Cryptography;
+
+using Org.BouncyCastle.Asn1;
+using Org.BouncyCastle.Asn1.Ocsp;
+using Org.BouncyCastle.Asn1.X509;
 using Org.BouncyCastle.Ocsp;
 
 using org.GraphDefined.Vanaheimr.Illias;
@@ -93,6 +98,16 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         public new const String DefaultHTTPUserAgent = "GraphDefined WWCP OPCP OCSP Client";
 
+        /// <summary>
+        /// How far the clocks of this client and of a responder may be apart.
+        /// </summary>
+        public static readonly TimeSpan  ClockTolerance   = TimeSpan.FromMinutes(5);
+
+        /// <summary>
+        /// How old an answer may be that does not say itself until when it can be relied upon.
+        /// </summary>
+        public static readonly TimeSpan  MaximumAge       = TimeSpan.FromHours(1);
+
         #endregion
 
         #region Constructor(s)
@@ -126,8 +141,8 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="EventTrackingId">An optional event tracking identification.</param>
         /// <param name="CancellationToken">An optional token to cancel this request.</param>
         /// <remarks>
-        /// Anything that goes wrong - an unreachable responder, an unsigned answer, an answer
-        /// about a different certificate - comes back as Unknown with a reason, never as Good.
+        /// Anything that goes wrong - an unreachable responder, an unsigned answer, an outdated
+        /// one, an answer about a different certificate - comes back as Unknown with a reason, never as Good.
         /// Deciding what to do about not knowing belongs to the caller: the specification has the
         /// pools refuse, and a caller that treated silence as approval would have no revocation
         /// checking at all.
@@ -143,15 +158,12 @@ namespace cloud.charging.open.protocols.opcp
 
                 #region Ask
 
-                var certificateID  = OCSPResponder.CertificateIDOf(Certificate, Issuer);
-
-                var generator      = new OcspReqGenerator();
-                generator.AddRequest(certificateID);
+                var nonce          = RandomNumberGenerator.GetBytes(32);
 
                 var httpResponse   = await RunRequest(
                                                HTTPMethod.POST,
                                                RemoteURL.Path,
-                                               Content:            generator.Generate().GetEncoded(),
+                                               Content:            CreateRequest(Certificate, Issuer, nonce),
                                                ContentType:        OPCPContentTypes.OCSPRequest,
                                                EventTrackingId:    EventTrackingId,
                                                CancellationToken:  CancellationToken
@@ -165,9 +177,72 @@ namespace cloud.charging.open.protocols.opcp
 
                 #endregion
 
+                return ReadResponse(httpResponse.HTTPBody, Certificate, Issuer, nonce);
+
+            }
+            catch (Exception e)
+            {
+                return OCSPResult.Unknown($"The revocation check failed: {e.Message}");
+            }
+
+        }
+
+        #endregion
+
+
+        #region (internal, static) CreateRequest(Certificate, Issuer, Nonce)
+
+        /// <summary>
+        /// Build the question: this certificate, and a random number to recognize the answer by.
+        /// </summary>
+        /// <param name="Certificate">The certificate to ask about.</param>
+        /// <param name="Issuer">The authority that issued it.</param>
+        /// <param name="Nonce">A random number.</param>
+        internal static Byte[] CreateRequest(PnCCertificate  Certificate,
+                                             PnCCertificate  Issuer,
+                                             Byte[]          Nonce)
+        {
+
+            var generator   = new OcspReqGenerator();
+            generator.AddRequest(OCSPResponder.CertificateIDOf(Certificate, Issuer));
+
+            var extensions  = new X509ExtensionsGenerator();
+            extensions.AddExtension(OcspObjectIdentifiers.PkixOcspNonce, false, new DerOctetString(Nonce));
+            generator.SetRequestExtensions(extensions.Generate());
+
+            return generator.Generate().GetEncoded();
+
+        }
+
+        #endregion
+
+        #region (internal, static) ReadResponse (ResponseDER, Certificate, Issuer, Nonce, Now = null)
+
+        /// <summary>
+        /// Read an answer, and believe it only if it was made by somebody entitled to make it,
+        /// about this certificate, and recently.
+        /// </summary>
+        /// <param name="ResponseDER">The DER encoding of an OCSP response.</param>
+        /// <param name="Certificate">The certificate that was asked about.</param>
+        /// <param name="Issuer">The authority that issued it.</param>
+        /// <param name="Nonce">The random number that was sent along with the question.</param>
+        /// <param name="Now">An optional current time.</param>
+        internal static OCSPResult ReadResponse(Byte[]           ResponseDER,
+                                                PnCCertificate   Certificate,
+                                                PnCCertificate   Issuer,
+                                                Byte[]           Nonce,
+                                                DateTimeOffset?  Now   = null)
+        {
+
+            var now = Now ?? DateTimeOffset.UtcNow;
+
+            try
+            {
+
                 #region Read
 
-                var ocspResponse = new OcspResp(httpResponse.HTTPBody);
+                var certificateID  = OCSPResponder.CertificateIDOf(Certificate, Issuer);
+                var ocspResponse   = new OcspResp(ResponseDER);
 
                 if (ocspResponse.Status != OcspRespStatus.Successful)
                     return OCSPResult.Unknown($"The responder answered with status {ocspResponse.Status}.");
@@ -177,10 +252,29 @@ namespace cloud.charging.open.protocols.opcp
 
                 #endregion
 
-                #region Believe it only if the issuer signed it
+                #region Believe it only if the issuer signed it, or somebody the issuer appointed
 
-                if (!basicResponse.Verify(Issuer.BouncyCastleCertificate.GetPublicKey()))
-                    return OCSPResult.Unknown("The responder's answer is not signed by the issuing authority.");
+                if (!basicResponse.Verify(Issuer.BouncyCastleCertificate.GetPublicKey()) &&
+                    !IsSignedByAppointedResponder(basicResponse, Issuer, now))
+                {
+                    return OCSPResult.Unknown("The responder's answer is not signed by the issuing authority, " +
+                                              "nor by a responder that authority appointed.");
+                }
+
+                #endregion
+
+                #region And only if it answers this question
+
+                // A responder may leave the nonce out - many prepare their answers in advance and
+                // cannot know it - and then the validity period below is what limits a replay.
+                // One that returns a different nonce is answering somebody else.
+                var returnedNonce = basicResponse.GetExtensionValue(OcspObjectIdentifiers.PkixOcspNonce);
+
+                if (returnedNonce is not null &&
+                   !returnedNonce.GetOctets().AsSpan().SequenceEqual(new DerOctetString(Nonce).GetEncoded()))
+                {
+                    return OCSPResult.Unknown("The responder's answer belongs to a different question.");
+                }
 
                 #endregion
 
@@ -190,6 +284,21 @@ namespace cloud.charging.open.protocols.opcp
 
                 if (single is null)
                     return OCSPResult.Unknown("The responder answered about a different certificate.");
+
+                #endregion
+
+                #region And only for as long as it is meant to be believed
+
+                var thisUpdate  = AsUTC(single.ThisUpdate);
+                var nextUpdate  = single.NextUpdate.HasValue
+                                      ? AsUTC(single.NextUpdate.Value)
+                                      : thisUpdate + MaximumAge;
+
+                if (thisUpdate > now + ClockTolerance)
+                    return OCSPResult.Unknown($"The responder's answer is only valid from {thisUpdate:yyyy-MM-dd HH:mm:ss} UTC on.");
+
+                if (nextUpdate < now - ClockTolerance)
+                    return OCSPResult.Unknown($"The responder's answer is out of date since {nextUpdate:yyyy-MM-dd HH:mm:ss} UTC.");
 
                 #endregion
 
@@ -218,6 +327,42 @@ namespace cloud.charging.open.protocols.opcp
             }
 
         }
+
+        #endregion
+
+        #region (private, static) IsSignedByAppointedResponder(Response, Issuer, Now)
+
+        /// <summary>
+        /// Whether an answer was signed by a responder the issuing authority appointed.
+        ///
+        /// Real authorities keep their own key offline and have a responder sign instead. RFC 6960
+        /// §4.2.2.2 has such a responder send its certificate along, and says what makes it one: the
+        /// authority itself issued that certificate, and issued it for signing OCSP answers.
+        /// Without that purpose, every vehicle could vouch for every other one of its manufacturer.
+        /// </summary>
+        /// <remarks>
+        /// Whether the responder's own certificate has been revoked is not asked, which RFC 6960
+        /// leaves to the authority and to local policy: authorities issue these for short periods
+        /// and mark them as not to be checked, since the question would go to the same responder.
+        /// </remarks>
+        private static Boolean IsSignedByAppointedResponder(BasicOcspResp   Response,
+                                                            PnCCertificate  Issuer,
+                                                            DateTimeOffset  Now)
+
+            => Response.GetCerts().
+                        Select(PnCCertificate.From).
+                        Any   (responder => responder.IsValidAt(Now) &&
+                                            responder.BouncyCastleCertificate.GetExtendedKeyUsage()?.Contains(KeyPurposeID.id_kp_OCSPSigning) == true &&
+                                            PnCChainValidator.IsIssuedBy(responder, Issuer) &&
+                                            Response.Verify(responder.BouncyCastleCertificate.GetPublicKey()));
+
+        #endregion
+
+        #region (private, static) AsUTC(Timestamp)
+
+        private static DateTimeOffset AsUTC(DateTime Timestamp)
+
+            => new (Timestamp.ToUniversalTime(), TimeSpan.Zero);
 
         #endregion
 

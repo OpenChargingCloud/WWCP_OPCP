@@ -145,24 +145,26 @@ namespace cloud.charging.open.protocols.opcp
         #endregion
 
 
-        #region With(IsDefault = null, ContractCertificate = null)
+        #region With(IsDefault = null, ContractCertificate = null, CpsV2GRootCertificateFingerprint = null)
 
         /// <summary>
         /// Return this contract with what the pool worked out about it.
         /// </summary>
         /// <param name="IsDefault">Whether it is the contract to install by default.</param>
         /// <param name="ContractCertificate">The contract certificate read out of the signed data.</param>
-        public SignedContractData With(Boolean?         IsDefault             = null,
-                                       PnCCertificate?  ContractCertificate   = null)
+        /// <param name="CpsV2GRootCertificateFingerprint">The V2G root its signer turned out to chain to.</param>
+        public SignedContractData With(Boolean?         IsDefault                          = null,
+                                       PnCCertificate?  ContractCertificate                = null,
+                                       String?          CpsV2GRootCertificateFingerprint   = null)
 
             => new (EMAId,
                     PCID,
                     SignedContractDataXML,
                     XSDMsgDefNamespace,
                     Metadata,
-                    CpsV2GRootCertificateFingerprint,
-                    IsDefault           ?? this.IsDefault,
-                    ContractCertificate ?? this.ContractCertificate);
+                    CpsV2GRootCertificateFingerprint ?? this.CpsV2GRootCertificateFingerprint,
+                    IsDefault                        ?? this.IsDefault,
+                    ContractCertificate              ?? this.ContractCertificate);
 
         #endregion
 

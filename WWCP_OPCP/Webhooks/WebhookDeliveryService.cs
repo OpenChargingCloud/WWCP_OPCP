@@ -23,6 +23,8 @@ using System.Text;
 using Newtonsoft.Json;
 
 using org.GraphDefined.Vanaheimr.Illias;
+using org.GraphDefined.Vanaheimr.Hermod;
+using org.GraphDefined.Vanaheimr.Hermod.DNS;
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
 
 #endregion
@@ -84,6 +86,8 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         public const String SignaturePrefix             = "sha256=";
 
+        private readonly Lazy<IDNSClient> dnsClient;
+
         private Int32                    outstanding;
         private TaskCompletionSource     idle   = new (TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -111,6 +115,16 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         public TimeSpan               RequestTimeout    { get; }
 
+        /// <summary>
+        /// Whether events may go over plain HTTP, and to addresses that are not on the internet.
+        /// </summary>
+        /// <remarks>
+        /// For an ecosystem on a developer's machine. Anywhere else it lets everyone who may
+        /// register an endpoint - which is every partner - have this service send requests into
+        /// the network it runs in, and it sends contract certificates in the clear.
+        /// </remarks>
+        public Boolean                AllowInsecureTargets  { get; }
+
         #endregion
 
         #region Events
@@ -131,20 +145,29 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="MaximumAttempts">How many times a delivery is tried in all.</param>
         /// <param name="RetryInterval">How long to wait between tries.</param>
         /// <param name="RequestTimeout">How long to wait for a partner to answer.</param>
+        /// <param name="AllowInsecureTargets">Whether events may go over plain HTTP and to internal addresses. Only for development.</param>
+        /// <param name="DNSClient">An optional DNS client to look up the partners' host names with.</param>
         /// <remarks>
         /// The defaults are the specification's: a server error is retried three times at hourly
         /// intervals, after which the event is dropped.
         /// </remarks>
-        public WebhookDeliveryService(IWebhookEndpointStore?  Endpoints         = null,
-                                      Byte?                   MaximumAttempts   = null,
-                                      TimeSpan?               RetryInterval     = null,
-                                      TimeSpan?               RequestTimeout    = null)
+        public WebhookDeliveryService(IWebhookEndpointStore?  Endpoints              = null,
+                                      Byte?                   MaximumAttempts        = null,
+                                      TimeSpan?               RetryInterval          = null,
+                                      TimeSpan?               RequestTimeout         = null,
+                                      Boolean                 AllowInsecureTargets   = false,
+                                      IDNSClient?             DNSClient              = null)
         {
 
             this.Endpoints        = Endpoints ?? new InMemoryWebhookEndpointStore();
             this.MaximumAttempts  = MaximumAttempts ?? 4;
             this.RetryInterval    = RetryInterval   ?? TimeSpan.FromHours(1);
             this.RequestTimeout   = RequestTimeout  ?? TimeSpan.FromSeconds(30);
+
+            this.AllowInsecureTargets  = AllowInsecureTargets;
+            this.dnsClient             = DNSClient is not null
+                                             ? new Lazy<IDNSClient>(DNSClient)
+                                             : new Lazy<IDNSClient>(() => new DNSClient());
 
         }
 
@@ -365,17 +388,7 @@ namespace cloud.charging.open.protocols.opcp
             if (!Endpoint.Wants(Event.EventType))
                 return false;
 
-            var emaId = Event.EMAId;
-
-            if (emaId.HasValue && !Endpoint.MayHearAbout(emaId.Value))
-                return false;
-
-            var pcid = Event.PCID;
-
-            if (pcid.HasValue && !Endpoint.MayHearAbout(pcid.Value))
-                return false;
-
-            return true;
+            return Endpoint.MayHearAbout(Event.EMAId, Event.PCID);
 
         }
 
@@ -422,7 +435,9 @@ namespace cloud.charging.open.protocols.opcp
                 try
                 {
 
-                    using var client = new HTTPClient(Endpoint.URL);
+                    using var client = AllowInsecureTargets
+                                           ? new HTTPClient(Endpoint.URL)
+                                           : await WebhookTarget.Connect(Endpoint.URL, dnsClient.Value, attempt, CancellationToken);
 
                     var response = await client.RunRequest(
                                              HTTPMethod.POST,
@@ -430,6 +445,10 @@ namespace cloud.charging.open.protocols.opcp
                                              ContentType:  HTTPContentType.Application.JSON_UTF8,
                                              Content:      Body,
                                              RequestBuilder: builder => {
+
+                                                 // Named here, because a client that was given an
+                                                 // address would name the address.
+                                                 builder.Host = Endpoint.URL.HostHeader;
 
                                                  if (signature is not null)
                                                  {
@@ -456,6 +475,11 @@ namespace cloud.charging.open.protocols.opcp
                     if (response.HTTPStatusCode.Code < 500)
                         return new WebhookDelivery(Endpoint, Event, false, response.HTTPStatusCode, attempt, lastError);
 
+                }
+                catch (WebhookTargetException e)
+                {
+                    // Not a partner that is failing, but one this service will not talk to.
+                    return new WebhookDelivery(Endpoint, Event, false, null, attempt, e.Message);
                 }
                 catch (Exception e)
                 {

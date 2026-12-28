@@ -247,7 +247,7 @@ namespace cloud.charging.open.protocols.opcp
                                                     "PCID", out var pcid, out response))
                         return response;
 
-                    if (!MayActFor(tokenInfo, pcid, request, out response))
+                    if (!TryAuthorizeFor(request, tokenInfo, pcid, out response))
                         return response;
 
                     var removed = await Store.Remove(pcid);
@@ -410,32 +410,6 @@ namespace cloud.charging.open.protocols.opcp
             #endregion
 
             return (result.Anchor, null);
-
-        }
-
-        #endregion
-
-        #region (private) MayActFor(TokenInfo, PCID, Request, out Response)
-
-        /// <summary>
-        /// Whether the caller may act for the vehicle behind the given PCID.
-        /// </summary>
-        private Boolean MayActFor(OPCPTokenInfo                           TokenInfo,
-                                  PCID                                    PCID,
-                                  HTTPRequest                             Request,
-                                  [NotNullWhen(false)] out HTTPResponse?  Response)
-        {
-
-            Response = null;
-
-            if (AccessTokenValidator is null || TokenInfo.MayActFor(PCID))
-                return true;
-
-            Response = Refuse(Request,
-                              HTTPStatusCode.Forbidden,
-                              $"The given token is not authorized for the World Manufacturer Identifier '{PCID.WMI}'!");
-
-            return false;
 
         }
 

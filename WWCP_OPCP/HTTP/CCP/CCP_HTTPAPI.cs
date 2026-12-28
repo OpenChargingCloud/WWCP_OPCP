@@ -49,14 +49,19 @@ namespace cloud.charging.open.protocols.opcp
         #region Properties
 
         /// <summary>
+        /// Where the V2G roots are, against which whoever signed a contract is validated.
+        /// </summary>
+        public IRootCertificateStore  RootCertificates    { get; }
+
+        /// <summary>
         /// Where this pool keeps its contracts.
         /// </summary>
-        public IContractDataStore   Store    { get; }
+        public IContractDataStore     Store               { get; }
 
         /// <summary>
         /// What reads and writes the ISO 15118 structures the pool moves without looking inside.
         /// </summary>
-        public IContractDataCodec   Codec    { get; }
+        public IContractDataCodec     Codec               { get; }
 
         #endregion
 
@@ -99,11 +104,16 @@ namespace cloud.charging.open.protocols.opcp
         /// Create a new Contract Certificate Pool.
         /// </summary>
         /// <param name="HTTPServer">The HTTP server to attach to.</param>
+        /// <param name="RootCertificates">
+        /// Where the V2G roots are. Not optional: a pool that did not know whom to trust would
+        /// take a contract from anyone who can sign one, which is anyone.
+        /// </param>
         /// <param name="Codec">An optional ISO 15118 codec, otherwise the test one.</param>
         /// <param name="Store">An optional store, otherwise an in-memory one.</param>
         /// <param name="AccessTokenValidator">An optional validator of access tokens.</param>
         /// <param name="RootPath">An optional path prefix.</param>
         public CCP_HTTPAPI(HTTPServer              HTTPServer,
+                           IRootCertificateStore   RootCertificates,
                            IContractDataCodec?     Codec                  = null,
                            IContractDataStore?     Store                  = null,
                            IAccessTokenValidator?  AccessTokenValidator   = null,
@@ -116,8 +126,9 @@ namespace cloud.charging.open.protocols.opcp
 
         {
 
-            this.Store  = Store ?? new InMemoryContractDataStore();
-            this.Codec  = Codec ?? new TestContractDataCodec();
+            this.RootCertificates  = RootCertificates ?? throw new ArgumentNullException(nameof(RootCertificates));
+            this.Store             = Store            ?? new InMemoryContractDataStore();
+            this.Codec             = Codec            ?? new TestContractDataCodec();
 
             RegisterURLTemplates();
 
@@ -294,14 +305,53 @@ namespace cloud.charging.open.protocols.opcp
                     if (!Codec.TryReadSignedContractData(contractData.SignedContractDataXML, out var inner, out var readError))
                         return Refuse(request, HTTPStatusCode.BadRequest, readError);
 
-                    var replaced = await Store.Get(contractData.EMAId) is not null;
+                    #region What was signed has to be what the request says it is
 
-                    var stored   = await Store.Add(contractData.With(ContractCertificate: inner.ContractCertificate));
+                    if (inner.Contract != contractData.EMAId)
+                        return Refuse(request,
+                                      HTTPStatusCode.BadRequest,
+                                      $"The given EMAID '{contractData.EMAId}' is not the contract that was signed!");
+
+                    #endregion
+
+                    #region And whoever signed it has to be somebody
+
+                    // A genuine signature only says that the data is what its signer signed. Who
+                    // that signer is follows from the V2G root it chains to - the same check a
+                    // vehicle makes before it installs the contract.
+                    if (!Codec.TryReadSigner(contractData.SignedContractDataXML, out var signer, out var signerSubCAs, out var signerError))
+                        return Refuse(request, HTTPStatusCode.BadRequest, signerError);
+
+                    var v2gRoots    = (await RootCertificates.GetAll(RootCertificateType.V2G)).
+                                          Select(rootCertificate => rootCertificate.Certificate).
+                                          ToArray();
+
+                    var validation  = PnCChainValidator.Validate(signer, signerSubCAs, v2gRoots);
+
+                    if (!validation.IsValid)
+                        return Refuse(request,
+                                      HTTPStatusCode.BadRequest,
+                                      $"The signer of this contract data is not trusted: {validation.Reason}");
+
+                    #endregion
+
+                    // The root is the one that was found, not the one the request may have named.
+                    var stored      = await Store.Add(
+                                                contractData.With(
+                                                    ContractCertificate:               inner.ContractCertificate,
+                                                    CpsV2GRootCertificateFingerprint:  validation.Anchor!.SHA256Fingerprint
+                                                )
+                                            );
+
+                    if (stored is null)
+                        return Refuse(request,
+                                      HTTPStatusCode.BadRequest,
+                                      "Invalid Tupple - EMAID is already used by other PCID.");
 
                     if (OnContractStored is not null)
-                        await OnContractStored.Invoke(stored, replaced);
+                        await OnContractStored.Invoke(stored.Contract, stored.Replaced);
 
-                    return Respond(request, HTTPStatusCode.Created, stored.ToContractInfo());
+                    return Respond(request, HTTPStatusCode.Created, stored.Contract.ToContractInfo());
 
                 }
             );
@@ -331,10 +381,8 @@ namespace cloud.charging.open.protocols.opcp
                                                       "EMAID", out var emaId, out response))
                         return response;
 
-                    if (AccessTokenValidator is not null && !tokenInfo.MayActFor(emaId))
-                        return Refuse(request,
-                                      HTTPStatusCode.Forbidden,
-                                      $"The given token is not authorized for the e-mobility provider '{emaId.ProviderId}'!");
+                    if (!TryAuthorizeFor(request, tokenInfo, emaId, out response))
+                        return response;
 
                     var removed = await Store.Remove(emaId);
 
@@ -377,6 +425,9 @@ namespace cloud.charging.open.protocols.opcp
 
                     if (!TryParseURLParameter<PCID>(request, "pcid", PCID.TryParse,
                                                     "PCID", out var pcid, out response))
+                        return response;
+
+                    if (!TryAuthorizeFor(request, tokenInfo, pcid, out response))
                         return response;
 
                     var contract = await Store.Get(emaId);
@@ -429,6 +480,9 @@ namespace cloud.charging.open.protocols.opcp
                                                       "EMAID", out var emaId, out response))
                         return response;
 
+                    if (!TryAuthorizeFor(request, tokenInfo, pcid, out response))
+                        return response;
+
                     return await Store.SetDefault(pcid, emaId)
 
                                ? Respond(request, HTTPStatusCode.OK)
@@ -461,9 +515,24 @@ namespace cloud.charging.open.protocols.opcp
                                                       "EMAID", out var emaId, out response))
                         return response;
 
+                    // The roles matrix opens this to mobility operators and the interface document
+                    // to manufacturers and charge point operators, so it is open to all three. An
+                    // operator is asked whose contract it is, a manufacturer whose car - and only a
+                    // charge point operator, which anybody's car may plug in at, is asked neither.
+                    var mayLookUpAny  = AccessTokenValidator is null || tokenInfo.HasRole(OPCPRole.CPO);
+                    var isOwnContract = mayLookUpAny || (tokenInfo.MayActFor(emaId) &&
+                                                         tokenInfo.HasAnyRole(OPCPRole.MO, OPCPRole.MO_ExternalPKI, OPCPRole.MO_V2GPKI));
+
+                    if (!isOwnContract && !tokenInfo.HasRole(OPCPRole.OEM))
+                        return Refuse(request,
+                                      HTTPStatusCode.Forbidden,
+                                      $"The given token is not authorized for the e-mobility provider '{emaId.ProviderId}'!");
+
                     var contract = await Store.Get(emaId);
 
-                    if (contract is null)
+                    // Somebody else's car is answered as not found: the request names no vehicle,
+                    // and a refusal would confirm that the contract exists.
+                    if (contract is null || (!isOwnContract && !tokenInfo.MayActFor(contract.PCID)))
                         return Refuse(request,
                                       HTTPStatusCode.NotFound,
                                       "The contract for the given EMAID not found.");
@@ -493,6 +562,9 @@ namespace cloud.charging.open.protocols.opcp
 
                     if (!TryParseURLParameter<PCID>(request, "id", PCID.TryParse,
                                                     "PCID", out var pcid, out response))
+                        return response;
+
+                    if (!TryAuthorizeFor(request, tokenInfo, pcid, out response))
                         return response;
 
                     return Respond(request,

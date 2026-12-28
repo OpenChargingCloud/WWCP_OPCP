@@ -122,6 +122,11 @@ namespace cloud.charging.open.protocols.opcp
                 if (anchor is not null)
                 {
 
+                    if (!MayStandAbove(path, anchor))
+                        return ChainValidationResult.Invalid(
+                                   $"'{anchor.CommonName}' does not allow this many certification authorities below it!"
+                               );
+
                     path.Add(anchor);
 
                     foreach (var certificate in path)
@@ -159,6 +164,20 @@ namespace cloud.charging.open.protocols.opcp
                 if (!issuer.IsCertificateAuthority)
                     return ChainValidationResult.Invalid(
                                $"'{issuer.CommonName}' issued '{current.CommonName}' but is not a certification authority!"
+                           );
+
+                // A certificate that says what its key is for has to say it is for this.
+                if (issuer.BouncyCastleCertificate.GetKeyUsage() is { } keyUsage &&
+                   (keyUsage.Length <= KeyCertSign || !keyUsage[KeyCertSign]))
+                {
+                    return ChainValidationResult.Invalid(
+                               $"'{issuer.CommonName}' issued '{current.CommonName}' but its key may not sign certificates!"
+                           );
+                }
+
+                if (!MayStandAbove(path, issuer))
+                    return ChainValidationResult.Invalid(
+                               $"'{issuer.CommonName}' does not allow this many certification authorities below it!"
                            );
 
                 unused.Remove(issuer);
@@ -216,7 +235,39 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region (private, static) IsIssuedBy(Certificate, Issuer)
+        #region (private, static) MayStandAbove(Path, Authority)
+
+        /// <summary>
+        /// Where RFC 5280 puts keyCertSign within the key usage bits.
+        /// </summary>
+        private const Int32 KeyCertSign = 5;
+
+        /// <summary>
+        /// Whether the path length constraint of the given authority leaves room for everything
+        /// already on the path below it.
+        ///
+        /// This is what keeps an issuing sub-CA from making further authorities: without it,
+        /// whoever holds the key of the lowest one could grow a hierarchy of their own under it.
+        /// </summary>
+        /// <param name="Path">The path so far, the leaf first.</param>
+        /// <param name="Authority">The authority about to be put on top of it.</param>
+        private static Boolean MayStandAbove(IReadOnlyList<PnCCertificate>  Path,
+                                             PnCCertificate                 Authority)
+        {
+
+            // -1 for something that is no authority, which for a trust anchor can only mean one
+            // that states no constraints at all; int.MaxValue for an authority without a limit.
+            var limit = Authority.BouncyCastleCertificate.GetBasicConstraints();
+
+            // The leaf does not count, and neither does a self-issued certificate (RFC 5280 6.1.4).
+            return limit < 0 ||
+                   limit >= Path.Skip(1).Count(certificate => certificate.SubjectName != certificate.IssuerName);
+
+        }
+
+        #endregion
+
+        #region (internal, static) IsIssuedBy(Certificate, Issuer)
 
         /// <summary>
         /// Whether the given certificate was issued by the given one.
@@ -225,8 +276,8 @@ namespace cloud.charging.open.protocols.opcp
         /// signature is what decides: a matching issuer name proves nothing on its own, and anyone
         /// can put any name in a certificate they generate.
         /// </summary>
-        private static Boolean IsIssuedBy(PnCCertificate  Certificate,
-                                          PnCCertificate  Issuer)
+        internal static Boolean IsIssuedBy(PnCCertificate  Certificate,
+                                           PnCCertificate  Issuer)
         {
 
             if (!String.Equals(Certificate.IssuerName, Issuer.SubjectName, StringComparison.Ordinal))

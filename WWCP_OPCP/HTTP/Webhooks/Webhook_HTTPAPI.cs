@@ -272,6 +272,12 @@ namespace cloud.charging.open.protocols.opcp
                                       HTTPStatusCode.BadRequest,
                                       "enabledEvents : at least one event has to be named!");
 
+                    if (!Delivery.AllowInsecureTargets &&
+                        !WebhookTarget.IsAcceptable(endpoint.URL, out var whyNot))
+                    {
+                        return Refuse(request, HTTPStatusCode.BadRequest, whyNot);
+                    }
+
                     // What the partner may hear about is not the partner's to state: it comes
                     // from the token, along with a fresh secret and an identification of ours.
                     var stored = await Endpoints.Add(
@@ -282,7 +288,11 @@ namespace cloud.charging.open.protocols.opcp
                                                ProviderIds:  tokenInfo.ProviderIds,
                                                WMIs:         tokenInfo.WMIs,
                                                UserRole:     tokenInfo.Roles.FirstOrDefault(),
-                                               UserName:     NameOf(tokenInfo)
+                                               UserName:     NameOf(tokenInfo),
+
+                                               // Without a validator there are no scopes, only
+                                               // an anonymous caller who may do everything.
+                                               IsUnrestricted:  AccessTokenValidator is null
                                            )
                                        );
 
@@ -364,6 +374,12 @@ namespace cloud.charging.open.protocols.opcp
                     if (!WebhookEndpoint.TryParse(json, out var update, out var errorResponse))
                         return Refuse(request, HTTPStatusCode.BadRequest, errorResponse);
 
+                    if (!Delivery.AllowInsecureTargets &&
+                        !WebhookTarget.IsAcceptable(update.URL, out var whyNot))
+                    {
+                        return Refuse(request, HTTPStatusCode.BadRequest, whyNot);
+                    }
+
                     // The identification, the secret, who owns it and what it may hear about
                     // stay what they were: an update edits the subscription, not the subscriber.
                     var stored = await Endpoints.Add(
@@ -374,7 +390,8 @@ namespace cloud.charging.open.protocols.opcp
                                                ProviderIds:  existing.ProviderIds,
                                                WMIs:         existing.WMIs,
                                                UserRole:     existing.UserRole,
-                                               UserName:     existing.UserName
+                                               UserName:     existing.UserName,
+                                               IsUnrestricted:  existing.IsUnrestricted
                                            )
                                        );
 

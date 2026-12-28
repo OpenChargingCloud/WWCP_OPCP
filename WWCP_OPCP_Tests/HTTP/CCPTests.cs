@@ -46,9 +46,14 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
         private IssuedCertificate vehicle = null!;
 
         [SetUp]
-        public void IssueVehicle()
+        public async Task IssueVehicle()
         {
+
             vehicle = pki.IssueProvisioningCertificate(pcid);
+
+            // The pool takes contracts only from a signer under a V2G root it was given.
+            await SeedRootCertificates();
+
         }
 
         private CCP_HTTPClient Signer()
@@ -58,7 +63,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             => new (baseURL, TokenFor(OPCPRole.CPO));
 
         private CCP_HTTPClient Manufacturer()
-            => new (baseURL, TokenFor(OPCPRole.OEM));
+            => new (baseURL, TokenFor([ OPCPRole.OEM ], [ pcid.WMI ]));
 
         private CCP_HTTPClient MobilityOperator()
             => new (baseURL, TokenFor([ OPCPRole.MO ], null, [ emaId.ProviderId ]));
@@ -576,6 +581,232 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                 Assert.That(deleted.HTTPStatusCode,       Is.EqualTo(HTTPStatusCode.NotFound));
                 Assert.That(deleted.Error!.FirstMessage,  Does.Contain("not found"));
             });
+
+        }
+
+        #endregion
+
+        #region A_manufacturer_has_no_say_over_somebody_elses_car()
+
+        /// <summary>
+        /// Being a manufacturer is a role; whose manufacturer is a scope. Listing a car's
+        /// contracts, choosing between them and collecting one all ask for both.
+        /// </summary>
+        [Test]
+        public async Task A_manufacturer_has_no_say_over_somebody_elses_car()
+        {
+
+            await Signer().AddSignedContractData(NewContract(emaId,  vehicle));
+            await Signer().AddSignedContractData(NewContract(emaId2, vehicle));
+
+            var stranger   = new CCP_HTTPClient(baseURL, TokenFor([ OPCPRole.OEM ], [ WMI.Parse("WVW") ]));
+
+            var listed     = await stranger.GetContracts(pcid);
+            var switched   = await stranger.SetDefaultContract(pcid, emaId2);
+            var collected  = await stranger.ProvideSignedContractData(emaId, pcid);
+            var looked     = await stranger.LookupContract(emaId);
+
+            Assert.Multiple(async () => {
+
+                Assert.That(listed.   HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.Forbidden));
+                Assert.That(switched. HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.Forbidden));
+                Assert.That(collected.HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.Forbidden));
+
+                Assert.That((await ccpAPI.Store.GetDefault(pcid))?.EMAId,  Is.EqualTo(emaId),
+                            "The car still charges under what it charged under before.");
+
+                // This request names no car, so a refusal would say that the contract exists.
+                Assert.That(looked.   HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.NotFound));
+
+            });
+
+        }
+
+        #endregion
+
+        #region A_contract_is_looked_up_by_those_it_concerns()
+
+        [Test]
+        public async Task A_contract_is_looked_up_by_those_it_concerns()
+        {
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            var stranger      = new CCP_HTTPClient(baseURL, TokenFor([ OPCPRole.MO ], null, [ Provider_Id.Parse("FRXYZ") ]));
+
+            var byStranger    = await stranger.             LookupContract(emaId);
+            var byOperator    = await MobilityOperator().   LookupContract(emaId);
+            var byMaker       = await Manufacturer().       LookupContract(emaId);
+            var byStation     = await ChargePointOperator().LookupContract(emaId);
+
+            Assert.Multiple(() => {
+                Assert.That(byStranger.HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.Forbidden));
+                Assert.That(byOperator.IsSuccess,       Is.True, byOperator.Error?.ToString());
+                Assert.That(byMaker.   IsSuccess,       Is.True, byMaker.   Error?.ToString());
+                Assert.That(byStation. IsSuccess,       Is.True, byStation. Error?.ToString());
+            });
+
+        }
+
+        #endregion
+
+        #region A_contract_signed_by_nobody_in_particular_is_refused()
+
+        /// <summary>
+        /// The signature is genuine. Its maker just is not anybody: the certificate chains to a
+        /// root this ecosystem never admitted, or comes without the chain that would say so.
+        /// </summary>
+        [Test]
+        public async Task A_contract_signed_by_nobody_in_particular_is_refused()
+        {
+
+            var untrusted     = await Signer().AddSignedContractData(SignedBy(pki.IssueUntrusted("Somebody"), pcid));
+
+            // An authority of a different trust domain is no better: a manufacturer does not
+            // provision contracts.
+            var wrongDomain   = await Signer().AddSignedContractData(SignedBy(pki.IssueProvisioningCertificate(pcid), pcid));
+
+            var withoutChain  = await Signer().AddSignedContractData(SignedBy(cpsSigner, pcid, WithChain: false));
+
+            Assert.Multiple(async () => {
+
+                foreach (var response in new[] { untrusted, wrongDomain, withoutChain })
+                {
+                    Assert.That(response.HTTPStatusCode,       Is.EqualTo(HTTPStatusCode.BadRequest));
+                    Assert.That(response.Error?.FirstMessage,  Does.Contain("not trusted"));
+                }
+
+                Assert.That(await ccpAPI.Store.Get(emaId),  Is.Null);
+
+            });
+
+        }
+
+        #endregion
+
+        #region A_pool_without_a_V2G_root_accepts_nothing()
+
+        /// <summary>
+        /// Not knowing whom to trust is a reason to trust nobody.
+        /// </summary>
+        [Test]
+        public async Task A_pool_without_a_V2G_root_accepts_nothing()
+        {
+
+            foreach (var root in await rcpAPI.Store.GetAll(RootCertificateType.V2G))
+                await rcpAPI.Store.Remove(root.Id!.Value);
+
+            var response = await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            Assert.That(response.HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.BadRequest));
+
+        }
+
+        #endregion
+
+        #region A_second_car_cannot_take_over_a_contract()
+
+        [Test]
+        public async Task A_second_car_cannot_take_over_a_contract()
+        {
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            var taken   = await Signer().AddSignedContractData(SignedBy(cpsSigner, PCID.Parse("ECD99999999999999")));
+            var renewed = await Signer().AddSignedContractData(NewContract(emaId, vehicle));
+
+            Assert.Multiple(async () => {
+                Assert.That(taken.  HTTPStatusCode,                    Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(taken.  Error?.FirstMessage,               Does.Contain("already used by other PCID"));
+                Assert.That(renewed.IsSuccess,                         Is.True, "Its own car may have it renewed.");
+                Assert.That((await ccpAPI.Store.Get(emaId))?.PCID,     Is.EqualTo(pcid));
+            });
+
+        }
+
+        #endregion
+
+        #region Of_many_cars_claiming_one_contract_at_once_exactly_one_gets_it()
+
+        /// <summary>
+        /// The same rule under contention, where checking first and writing afterwards would let
+        /// several of them through.
+        /// </summary>
+        [Test]
+        public async Task Of_many_cars_claiming_one_contract_at_once_exactly_one_gets_it()
+        {
+
+            var store    = new InMemoryContractDataStore();
+            var contract = NewContract(emaId, vehicle);
+
+            var results  = await Task.WhenAll(
+                               Enumerable.Range(0, 200).Select(i => Task.Run(() => store.Add(
+                                   new SignedContractData(emaId,
+                                                          PCID.Parse($"ECD{i:D14}"),
+                                                          contract.SignedContractDataXML,
+                                                          contract.XSDMsgDefNamespace)
+                               )))
+                           );
+
+            Assert.That(results.Count(result => result is not null),  Is.EqualTo(1));
+
+        }
+
+        #endregion
+
+        #region A_contract_filed_under_a_different_name_is_refused()
+
+        /// <summary>
+        /// What the request says it is has to be what was signed.
+        /// </summary>
+        [Test]
+        public async Task A_contract_filed_under_a_different_name_is_refused()
+        {
+
+            var contract = NewContract(emaId, vehicle);
+
+            var response = await Signer().AddSignedContractData(
+                                     new SignedContractData(emaId2,
+                                                            pcid,
+                                                            contract.SignedContractDataXML,
+                                                            contract.XSDMsgDefNamespace)
+                                 );
+
+            Assert.That(response.HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.BadRequest));
+
+        }
+
+        #endregion
+
+
+        #region (private) SignedBy(Signer, PCID, WithChain = true)
+
+        /// <summary>
+        /// The usual contract, filed for the given vehicle and signed by the given certificate.
+        /// </summary>
+        private SignedContractData SignedBy(IssuedCertificate  Signer,
+                                            PCID               PCID,
+                                            Boolean            WithChain   = true)
+        {
+
+            var usual = NewContract(emaId, vehicle);
+
+            Assert.That(new TestContractDataCodec().TryReadSignedContractData(usual.SignedContractDataXML, out var data, out var why),
+                        Is.True, why);
+
+            return new SignedContractData(
+                       emaId,
+                       PCID,
+                       TestContractDataCodec.SignContractData(
+                           data!,
+                           emaId,
+                           PCID,
+                           Signer.Certificate,
+                           Signer.PrivateKey,
+                           WithChain ? Signer.SubCAs : null
+                       ),
+                       usual.XSDMsgDefNamespace
+                   );
 
         }
 

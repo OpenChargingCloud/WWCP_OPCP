@@ -158,11 +158,13 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="PCID">The vehicle it is for, when it is known.</param>
         /// <param name="SignerCertificate">The certificate the signature is made under.</param>
         /// <param name="SigningKey">The key to sign with.</param>
-        public static Byte[] SignContractData(ContractData            ContractData,
-                                              EMA_Id                  EMAId,
-                                              PCID?                   PCID,
-                                              PnCCertificate          SignerCertificate,
-                                              AsymmetricKeyParameter  SigningKey)
+        /// <param name="SignerSubCAs">The intermediates between the signer and its V2G root.</param>
+        public static Byte[] SignContractData(ContractData                  ContractData,
+                                              EMA_Id                        EMAId,
+                                              PCID?                         PCID,
+                                              PnCCertificate                SignerCertificate,
+                                              AsymmetricKeyParameter        SigningKey,
+                                              IEnumerable<PnCCertificate>?  SignerSubCAs   = null)
         {
 
             var payload    = new JObject(
@@ -182,6 +184,7 @@ namespace cloud.charging.open.protocols.opcp
                        new JObject(
                            new JProperty("payload",            Convert.ToBase64String(canonical)),
                            new JProperty("signerCertificate",  SignerCertificate.Base64),
+                           new JProperty("signerSubCAs",       new JArray((SignerSubCAs ?? []).Select(subCA => subCA.Base64))),
                            new JProperty("signature",          Convert.ToBase64String(signer.GenerateSignature()))
                        ).ToString(Formatting.None)
                    );
@@ -200,22 +203,25 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="PCID">The vehicle it is for, when it is known.</param>
         /// <param name="SignerCertificate">The certificate the signature is made under.</param>
         /// <param name="SigningKey">The key to sign with.</param>
+        /// <param name="SignerSubCAs">The intermediates between the signer and its V2G root.</param>
         /// <remarks>
         /// Explicitly implemented, because a type cannot carry a static and an instance method of
         /// the same signature - and the static one above is what a test ecosystem calls directly,
         /// without going through the seam.
         /// </remarks>
-        Byte[] IContractDataCodec.SignContractData(ContractData            ContractData,
-                                                   EMA_Id                  EMAId,
-                                                   PCID?                   PCID,
-                                                   PnCCertificate          SignerCertificate,
-                                                   AsymmetricKeyParameter  SigningKey)
+        Byte[] IContractDataCodec.SignContractData(ContractData                  ContractData,
+                                                   EMA_Id                        EMAId,
+                                                   PCID?                         PCID,
+                                                   PnCCertificate                SignerCertificate,
+                                                   AsymmetricKeyParameter        SigningKey,
+                                                   IEnumerable<PnCCertificate>?  SignerSubCAs)
 
             => TestContractDataCodec.SignContractData(ContractData,
                                                       EMAId,
                                                       PCID,
                                                       SignerCertificate,
-                                                      SigningKey);
+                                                      SigningKey,
+                                                      SignerSubCAs);
 
         #endregion
 
@@ -268,6 +274,51 @@ namespace cloud.charging.open.protocols.opcp
                 ErrorResponse = "The signed contract data could not be read: " + e.Message;
                 return false;
             }
+
+        }
+
+        #endregion
+
+        #region TryReadSigner(SignedContractData, out SignerCertificate, out SignerSubCAs, out ErrorResponse)
+
+        /// <summary>
+        /// Verify the signature of signed contract data, and say who made it.
+        /// </summary>
+        /// <param name="SignedContractData">The signed contract data.</param>
+        /// <param name="SignerCertificate">The certificate the signature was verified under.</param>
+        /// <param name="SignerSubCAs">The intermediates that came with it.</param>
+        /// <param name="ErrorResponse">Why the signature is not acceptable.</param>
+        public Boolean TryReadSigner(Byte[]                                   SignedContractData,
+                                     [NotNullWhen(true)]  out PnCCertificate? SignerCertificate,
+                                     out IEnumerable<PnCCertificate>          SignerSubCAs,
+                                     [NotNullWhen(false)] out String?         ErrorResponse)
+        {
+
+            SignerSubCAs = [];
+
+            if (!VerifySignedContractData(SignedContractData, out SignerCertificate, out ErrorResponse))
+                return false;
+
+            var subCAs = new List<PnCCertificate>();
+
+            // The intermediates are not covered by the signature and need not be: each of them is
+            // believed because of who signed it, or not at all.
+            foreach (var token in JObject.Parse(Encoding.UTF8.GetString(SignedContractData))["signerSubCAs"] as JArray ?? [])
+            {
+
+                if (!PnCCertificate.TryParse(token.Value<String>() ?? "", out var subCA, out var why))
+                {
+                    SignerCertificate  = null;
+                    ErrorResponse      = $"The signed contract data carries an unreadable certificate of its signer's chain: {why}";
+                    return false;
+                }
+
+                subCAs.Add(subCA);
+
+            }
+
+            SignerSubCAs = subCAs;
+            return true;
 
         }
 

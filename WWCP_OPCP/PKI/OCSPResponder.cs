@@ -20,6 +20,7 @@
 using System.Collections.Concurrent;
 
 using Org.BouncyCastle.Asn1;
+using Org.BouncyCastle.Asn1.Ocsp;
 using Org.BouncyCastle.Asn1.Oiw;
 using Org.BouncyCastle.Asn1.X509;
 using Org.BouncyCastle.Crypto;
@@ -230,6 +231,17 @@ namespace cloud.charging.open.protocols.opcp
                         null
                     );
 
+                }
+
+                // Handing the asker's own random number back is what proves that this answer was
+                // made for this question, and not recorded from an earlier one.
+                var nonce         = request.GetExtensionValue(OcspObjectIdentifiers.PkixOcspNonce);
+
+                if (nonce is not null)
+                {
+                    var extensions = new X509ExtensionsGenerator();
+                    extensions.AddExtension(OcspObjectIdentifiers.PkixOcspNonce, false, nonce.GetOctets());
+                    responses.SetResponseExtensions(extensions.Generate());
                 }
 
                 var basicResponse = responses.Generate(

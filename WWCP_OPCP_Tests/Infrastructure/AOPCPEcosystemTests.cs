@@ -141,6 +141,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
 
             ccpAPI          = new CCP_HTTPAPI(
                                   httpServer,
+                                  rcpAPI.Store,
                                   AccessTokenValidator: tokenIssuer
                               );
 
@@ -198,7 +199,12 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
                                       // gets to recover.
                                       MaximumAttempts:  3,
                                       RetryInterval:    TimeSpan.FromMilliseconds(20),
-                                      RequestTimeout:   TimeSpan.FromSeconds(5)
+                                      RequestTimeout:   TimeSpan.FromSeconds(5),
+
+                                      // The partners of this ecosystem are on the same machine
+                                      // and have no certificates. WebhookTargetTests covers what
+                                      // a service does that is not told this.
+                                      AllowInsecureTargets:  true
                                   ),
                                   AccessTokenValidator: tokenIssuer
                               );
@@ -322,7 +328,8 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
                                     EMAId,
                                     pcid,
                                     cpsSigner.Certificate,
-                                    cpsSigner.PrivateKey
+                                    cpsSigner.PrivateKey,
+                                    cpsSigner.SubCAs
                                 ),
                                 XSD_MsgDefNamespace.ISO15118_2,
                                 CpsV2GRootCertificateFingerprint: pki.V2GRoot.Certificate.SHA256Fingerprint

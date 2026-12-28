@@ -519,7 +519,8 @@ namespace cloud.charging.open.protocols.opcp
                                  emaId.Value,
                                  SignRequest.PCID,
                                  signer.Certificate,
-                                 signer.PrivateKey
+                                 signer.PrivateKey,
+                                 signer.SubCAs
                              );
 
             #region File it, when that is what was asked for
@@ -671,7 +672,8 @@ namespace cloud.charging.open.protocols.opcp
                                    GenerateRequest.EMAId,
                                    GenerateRequest.PCID,
                                    signer.Certificate,
-                                   signer.PrivateKey
+                                   signer.PrivateKey,
+                                   signer.SubCAs
                                );
 
             #endregion
@@ -756,14 +758,6 @@ namespace cloud.charging.open.protocols.opcp
                 return (HTTPStatusCode.InternalServerError,
                         "This contract provisioning service has no access to a contract certificate pool!");
 
-            // A contract belongs to one car. Letting a second car claim an EMAID already in use
-            // would take the contract away from the first one, which nobody asked for.
-            var existing = await ContractCertificatePool.Get(EMAId);
-
-            if (existing is not null && existing.PCID != PCID)
-                return (HTTPStatusCode.BadRequest,
-                        "Invalid Tupple - EMAID is already used by other PCID.");
-
             var stored = await ContractCertificatePool.Add(
                                    new SignedContractData(
                                        EMAId,
@@ -776,8 +770,13 @@ namespace cloud.charging.open.protocols.opcp
                                    )
                                );
 
+            // A contract belongs to one car, and this one belongs to another.
+            if (stored is null)
+                return (HTTPStatusCode.BadRequest,
+                        "Invalid Tupple - EMAID is already used by other PCID.");
+
             if (OnContractStored is not null)
-                await OnContractStored.Invoke(stored, existing is not null);
+                await OnContractStored.Invoke(stored.Contract, stored.Replaced);
 
             return null;
 

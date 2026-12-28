@@ -94,7 +94,8 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
         /// <summary>
         /// A client acting as one named partner - the name is what the service records an
-        /// endpoint's owner as.
+        /// endpoint's owner as. Unless a test says otherwise, a manufacturer is the one of this
+        /// suite's car and a mobility operator the one of its contract.
         /// </summary>
         private Webhook_HTTPClient Partner(String          Name,
                                            OPCPRole[]      Roles,
@@ -103,7 +104,12 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
             => new (baseURL,
                     new StaticAccessTokenProvider(
-                        tokenIssuer.IssueToken(Roles, WMIs, ProviderIds, ClientName: Name).AccessToken
+                        tokenIssuer.IssueToken(
+                            Roles,
+                            WMIs        ?? (Roles.Contains(OPCPRole.OEM) ? [ pcid. WMI        ] : null),
+                            ProviderIds ?? (Roles.Contains(OPCPRole.MO)  ? [ emaId.ProviderId ] : null),
+                            ClientName: Name
+                        ).AccessToken
                     ));
 
         /// <summary>
@@ -581,6 +587,8 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                             WebhookEventType.ContractCreated,
                             WebhookEventType.ContractDeliveredToOEM);
 
+            await SeedRootCertificates();
+
             var vehicle = pki.IssueProvisioningCertificate(pcid);
 
             await new CCP_HTTPClient(baseURL, TokenFor(OPCPRole.CPS)).AddSignedContractData(
@@ -731,6 +739,76 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             var response = await Partner("oem-backend", [ OPCPRole.OEM ]).CreateEndpoint(One, []);
 
             Assert.That(response.HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.BadRequest));
+
+        }
+
+        #endregion
+
+        #region A_partner_without_a_scope_hears_only_what_concerns_everybody()
+
+        /// <summary>
+        /// Naming nothing is not the same as being allowed everything. A charge point operator
+        /// learns about new trust anchors, and about nobody's cars or contracts.
+        /// </summary>
+        [Test]
+        public async Task A_partner_without_a_scope_hears_only_what_concerns_everybody()
+        {
+
+            await Subscribe(Partner("cpo-backend", [ OPCPRole.CPO ]), One, receiverOne,
+                            WebhookEventType.RootCertificateAdded,
+                            WebhookEventType.ContractCreated,
+                            WebhookEventType.ProvisioningCertificateDeleted);
+
+            var contract  = await webhookAPI.Delivery.Publish(WebhookEvent.ForContract(WebhookEventType.ContractCreated, emaId, pcid));
+            var vehicle   = await webhookAPI.Delivery.Publish(WebhookEvent.ForVehicle (WebhookEventType.ProvisioningCertificateDeleted, pcid));
+            var root      = await webhookAPI.Delivery.Publish(WebhookEvent.ForRootCertificate(
+                                                                  WebhookEventType.RootCertificateAdded,
+                                                                  new RootCertificate(RootCertificateType.V2G, pki.V2GRoot.Certificate)
+                                                              ));
+
+            Assert.Multiple(() => {
+                Assert.That(contract,  Is.Empty);
+                Assert.That(vehicle,   Is.Empty);
+                Assert.That(root,      Has.Exactly(1).Items);
+            });
+
+        }
+
+        #endregion
+
+        #region A_partner_cannot_give_itself_a_scope()
+
+        /// <summary>
+        /// Whatever a registration says about scopes is ignored, on creation and on update.
+        /// </summary>
+        [Test]
+        public async Task A_partner_cannot_give_itself_a_scope()
+        {
+
+            var client   = new RawOPCPClient(
+                               baseURL,
+                               new StaticAccessTokenProvider(
+                                   tokenIssuer.IssueToken([ OPCPRole.CPO ], ClientName: "curious-partner").AccessToken
+                               )
+                           );
+
+            var greedy   = new Newtonsoft.Json.Linq.JObject(
+                               new Newtonsoft.Json.Linq.JProperty("url",             One.ToString()),
+                               new Newtonsoft.Json.Linq.JProperty("enabledEvents",   new Newtonsoft.Json.Linq.JArray("oem.contract.created")),
+                               new Newtonsoft.Json.Linq.JProperty("wmis",            new Newtonsoft.Json.Linq.JArray(pcid.WMI.ToString())),
+                               new Newtonsoft.Json.Linq.JProperty("providerIds",     new Newtonsoft.Json.Linq.JArray(emaId.ProviderId.ToString())),
+                               new Newtonsoft.Json.Linq.JProperty("isUnrestricted",  true)
+                           );
+
+            await client.SendRaw(HTTPMethod.POST, $"{Webhook_HTTPClient.URLPrefix}/endpoints", greedy);
+
+            var endpoint = (await webhookAPI.Endpoints.GetAll()).Single();
+
+            await client.SendRaw(HTTPMethod.PUT, $"{Webhook_HTTPClient.URLPrefix}/endpoints/{endpoint.Id}", greedy);
+
+            var deliveries = await webhookAPI.Delivery.Publish(WebhookEvent.ForContract(WebhookEventType.ContractCreated, emaId, pcid));
+
+            Assert.That(deliveries,  Is.Empty);
 
         }
 

@@ -15,6 +15,12 @@
  * limitations under the License.
  */
 
+#region Usings
+
+using org.GraphDefined.Vanaheimr.Hermod.PKI;
+
+#endregion
+
 namespace cloud.charging.open.protocols.opcp.Tests.PKI
 {
 
@@ -344,6 +350,56 @@ namespace cloud.charging.open.protocols.opcp.Tests.PKI
             Assert.Multiple(() => {
                 Assert.That(result.IsValid,  Is.False, "A matching name is not a signature.");
                 Assert.That(result.Reason,   Does.Contain("neither a trusted root"));
+            });
+
+        }
+
+        #endregion
+
+        #region An_issuing_authority_cannot_make_further_authorities()
+
+        /// <summary>
+        /// The lowest sub-CA carries a path length of zero: it may issue leaves and nothing else.
+        /// Everything about this chain is properly signed, which is exactly why the constraint
+        /// has to be looked at.
+        /// </summary>
+        [Test]
+        public void An_issuing_authority_cannot_make_further_authorities()
+        {
+
+            var rogueKey    = PKIFactory.GenerateECCKeyPair("secp256r1");
+            var vehicleKey  = PKIFactory.GenerateECCKeyPair("secp256r1");
+
+            var rogue       = PnCCertificate.From(
+                                  PKIFactory.CreateIntermediateCA(
+                                      "OEM Sub-CA 3",
+                                      rogueKey.Public,
+                                      pki.OEMSubCA2.PrivateKey,
+                                      pki.OEMSubCA2.Certificate.BouncyCastleCertificate,
+                                      TimeSpan.FromDays(30)
+                                  )
+                              );
+
+            var vehicle     = PnCCertificate.From(
+                                  PKIFactory.SignClientCertificate(
+                                      pcid.ToString(),
+                                      vehicleKey.Public,
+                                      rogueKey.Private,
+                                      rogue.BouncyCastleCertificate,
+                                      TimeSpan.FromDays(10)
+                                  )
+                              );
+
+            var result      = PnCChainValidator.ValidateProvisioningCertificate(
+                                  vehicle,
+                                  [ rogue, pki.OEMSubCA2.Certificate, pki.OEMSubCA1.Certificate ],
+                                  [ pki.OEMRoot.Certificate ],
+                                  pcid
+                              );
+
+            Assert.Multiple(() => {
+                Assert.That(result.IsValid,  Is.False);
+                Assert.That(result.Reason,   Does.Contain("OEM Sub-CA 2").And.Contain("does not allow this many"));
             });
 
         }

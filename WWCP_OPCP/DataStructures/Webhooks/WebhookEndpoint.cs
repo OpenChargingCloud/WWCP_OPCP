@@ -157,6 +157,16 @@ namespace cloud.charging.open.protocols.opcp
 
 
         /// <summary>
+        /// Whether this endpoint hears about everybody's vehicles and contracts.
+        /// </summary>
+        /// <remarks>
+        /// Only a service that validates no access tokens registers an endpoint like this: there,
+        /// nobody has a scope and everything is open anyway. It is never read from JSON and never
+        /// written to it, because it is not a partner's to ask for.
+        /// </remarks>
+        public Boolean                        IsUnrestricted    { get; }
+
+        /// <summary>
         /// Whether this endpoint is receiving events. An endpoint that says nothing about its
         /// status is receiving them: the specification's own create example says "enabled", and
         /// registering an endpoint that is off by default would be a surprising thing to do.
@@ -185,34 +195,37 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="WMIs">The vehicle manufacturers it may hear about.</param>
         /// <param name="UserRole">The role it was registered in.</param>
         /// <param name="UserName">Who registered it.</param>
+        /// <param name="IsUnrestricted">Whether it hears about everybody's vehicles and contracts.</param>
         public WebhookEndpoint(URL                             URL,
                                IEnumerable<WebhookEventType>   EnabledEvents,
-                               Webhook_Id?                     Id            = null,
-                               DateTimeOffset?                 Created       = null,
-                               String?                         Secret        = null,
-                               String?                         Status        = null,
-                               String?                         Description   = null,
-                               String?                         APIVersion    = null,
-                               JObject?                        Metadata      = null,
-                               IEnumerable<Provider_Id>?       ProviderIds   = null,
-                               IEnumerable<WMI>?               WMIs          = null,
-                               OPCPRole?                       UserRole      = null,
-                               String?                         UserName      = null)
+                               Webhook_Id?                     Id               = null,
+                               DateTimeOffset?                 Created          = null,
+                               String?                         Secret           = null,
+                               String?                         Status           = null,
+                               String?                         Description      = null,
+                               String?                         APIVersion       = null,
+                               JObject?                        Metadata         = null,
+                               IEnumerable<Provider_Id>?       ProviderIds      = null,
+                               IEnumerable<WMI>?               WMIs             = null,
+                               OPCPRole?                       UserRole         = null,
+                               String?                         UserName         = null,
+                               Boolean                         IsUnrestricted   = false)
         {
 
-            this.URL            = URL;
-            this.EnabledEvents  = EnabledEvents?.Distinct().ToArray() ?? [];
-            this.Id             = Id      ?? Webhook_Id.NewRandom();
-            this.Created        = Created ?? DateTimeOffset.UtcNow;
-            this.Secret         = Secret;
-            this.Status         = Status;
-            this.Description    = Description;
-            this.APIVersion     = APIVersion;
-            this.Metadata       = Metadata;
-            this.ProviderIds    = ProviderIds?.Distinct().ToArray() ?? [];
-            this.WMIs           = WMIs?.       Distinct().ToArray() ?? [];
-            this.UserRole       = UserRole;
-            this.UserName       = UserName;
+            this.URL             = URL;
+            this.EnabledEvents   = EnabledEvents?.Distinct().ToArray() ?? [];
+            this.Id              = Id      ?? Webhook_Id.NewRandom();
+            this.Created         = Created ?? DateTimeOffset.UtcNow;
+            this.Secret          = Secret;
+            this.Status          = Status;
+            this.Description     = Description;
+            this.APIVersion      = APIVersion;
+            this.Metadata        = Metadata;
+            this.ProviderIds     = ProviderIds?.Distinct().ToArray() ?? [];
+            this.WMIs            = WMIs?.       Distinct().ToArray() ?? [];
+            this.UserRole        = UserRole;
+            this.UserName        = UserName;
+            this.IsUnrestricted  = IsUnrestricted;
 
         }
 
@@ -247,27 +260,30 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="WMIs">The vehicle manufacturers it may hear about.</param>
         /// <param name="UserRole">The role it was registered in.</param>
         /// <param name="UserName">Who registered it.</param>
-        public WebhookEndpoint With(Webhook_Id?                Id            = null,
-                                    DateTimeOffset?            Created       = null,
-                                    String?                    Secret        = null,
-                                    IEnumerable<Provider_Id>?  ProviderIds   = null,
-                                    IEnumerable<WMI>?          WMIs          = null,
-                                    OPCPRole?                  UserRole      = null,
-                                    String?                    UserName      = null)
+        /// <param name="IsUnrestricted">Whether it hears about everybody's vehicles and contracts.</param>
+        public WebhookEndpoint With(Webhook_Id?                Id               = null,
+                                    DateTimeOffset?            Created          = null,
+                                    String?                    Secret           = null,
+                                    IEnumerable<Provider_Id>?  ProviderIds      = null,
+                                    IEnumerable<WMI>?          WMIs             = null,
+                                    OPCPRole?                  UserRole         = null,
+                                    String?                    UserName         = null,
+                                    Boolean?                   IsUnrestricted   = null)
 
             => new (URL,
                     EnabledEvents,
-                    Id          ?? this.Id,
-                    Created     ?? this.Created,
-                    Secret      ?? this.Secret,
+                    Id             ?? this.Id,
+                    Created        ?? this.Created,
+                    Secret         ?? this.Secret,
                     Status,
                     Description,
                     APIVersion,
                     Metadata,
-                    ProviderIds ?? this.ProviderIds,
-                    WMIs        ?? this.WMIs,
-                    UserRole    ?? this.UserRole,
-                    UserName    ?? this.UserName);
+                    ProviderIds    ?? this.ProviderIds,
+                    WMIs           ?? this.WMIs,
+                    UserRole       ?? this.UserRole,
+                    UserName       ?? this.UserName,
+                    IsUnrestricted ?? this.IsUnrestricted);
 
         #endregion
 
@@ -284,30 +300,41 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region MayHearAbout(EMAId | PCID)
+        #region MayHearAbout(EMAId, PCID)
 
         /// <summary>
-        /// Whether this endpoint is allowed to hear about the given contract.
+        /// Whether this endpoint is allowed to hear about the given contract and vehicle.
         /// </summary>
-        /// <param name="EMAId">A contract.</param>
+        /// <param name="EMAId">The contract an event is about, if it is about one.</param>
+        /// <param name="PCID">The vehicle an event is about, if it is about one.</param>
         /// <remarks>
-        /// An endpoint that names no providers hears about all of them - which is what an endpoint
-        /// registered by somebody who is not a mobility operator does. Naming some is what narrows
-        /// it, and is the whole point of the field.
+        /// <para>
+        /// An endpoint that names neither a provider nor a manufacturer hears about no contract
+        /// and no vehicle at all, only about what concerns everybody: the trust anchors. That is
+        /// what an endpoint registered with an unscoped token is - a charge point operator's, for
+        /// one, for whom the specification has no other events either.
+        /// </para>
+        /// <para>
+        /// An event about a vehicle and no contract in particular reaches every mobility operator
+        /// that has a scope. It names no provider to compare with, the specification addresses it
+        /// to mobility operators, and it lets them look up any vehicle anyway.
+        /// </para>
         /// </remarks>
-        public Boolean MayHearAbout(EMA_Id EMAId)
+        public Boolean MayHearAbout(EMA_Id?  EMAId,
+                                    PCID?    PCID)
+        {
 
-            => !ProviderIds.Any() ||
-               ProviderIds.Contains(EMAId.ProviderId);
+            if (IsUnrestricted || (!EMAId.HasValue && !PCID.HasValue))
+                return true;
 
-        /// <summary>
-        /// Whether this endpoint is allowed to hear about the given vehicle.
-        /// </summary>
-        /// <param name="PCID">A vehicle.</param>
-        public Boolean MayHearAbout(PCID PCID)
+            if (!ProviderIds.Any() && !WMIs.Any())
+                return false;
 
-            => !WMIs.Any() ||
-               WMIs.Contains(PCID.WMI);
+            // Of the scopes an endpoint has, every one that applies has to fit.
+            return (!EMAId.HasValue || !ProviderIds.Any() || ProviderIds.Contains(EMAId.Value.ProviderId)) &&
+                   (!PCID. HasValue || !WMIs.       Any() || WMIs.       Contains(PCID. Value.WMI));
+
+        }
 
         #endregion
 

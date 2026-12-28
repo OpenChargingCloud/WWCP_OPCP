@@ -54,7 +54,7 @@ WWCP_OPCP/
 ├── SECURITY.md
 ├── CLAUDE.md                          # orientation, build & test commands, ground rules
 ├── .gitignore
-├── libs/                              # existing submodules: OPCP (spec), Hermod, Styx
+├── libs/                              # existing submodules: OPCP (spec), Hermod, Styx, MetrologicalCBOR.NET (for Styx)
 ├── docs/
 │   └── implementation-plan.md         # this file
 ├── WWCP_OPCP/                         # main library
@@ -276,6 +276,7 @@ honor and the **clients** must expose:
 | Legacy `priority` vs `defaultContract` | model `defaultContract`, tolerate `priority` on input |
 | PCP rename notices (`subCA1Certificate`→`subCa1Certificate`, `vehicleCertificate`→`provisioningCertificate`) | accept both on parse, emit current spec names |
 | AKI dual encoding (base64 vs hex-with-colons) | `PnCCertificate` exposes both |
+| `lookupContract`: the roles matrix (`04_authentication.md:40`) opens it to MOs only, `ccp.v1.json` to OEMs and CPOs | open to all three: an MO for its own contracts, an OEM for its own vehicles, a CPO for any |
 | EMAID/PCID path patterns write the groups as `\w`, which admits underscores, while the narrative normalization rule is strictly alphanumeric | the stricter rule wins — an underscore is nothing ISO 15118 can carry |
 
 ### 5.5 PKI / crypto layer (BouncyCastle where .NET can't)
@@ -438,8 +439,8 @@ not be asking.
   rather than in a certificate store. A matching issuer name is checked first as a cheap filter, but
   only the signature decides.
 * `OCSPResponder`, `OCSPClient` and `OCSP_HTTPAPI` are RFC 6960, unauthenticated as the specification
-  requires. Everything that can go wrong — unreachable responder, unsigned answer, answer about a
-  different certificate — comes back as **Unknown, never as Good**. What to do about not knowing is
+  requires. Everything that can go wrong — unreachable responder, unsigned answer, outdated answer,
+  answer about a different certificate — comes back as **Unknown, never as Good**. What to do about not knowing is
   the caller's decision; the pools refuse.
 * `CSRBuilder` creates PKCS#10 requests, which Hermod cannot: it can only sign them.
 * **CRLs are deferred.** OCSP covers what phase 4's validation pipeline needs, and the specification
@@ -653,9 +654,34 @@ The Certificate Provisioning Service, the other half of this phase:
   in one of the three repositories is directly comparable with the other two. Two things differ,
   both because of the submodules: `git` is installed *before* the checkout, since without it
   `actions/checkout` falls back to a source tarball that has no submodules at all; and the SSH URLs
-  two of them are pinned by are rewritten to HTTPS for the runner rather than in `.gitmodules`, so
+  three of them are pinned by are rewritten to HTTPS for the runner rather than in `.gitmodules`, so
   that a developer's own clone keeps pushing the way it always has. Unlike the Hermod gate, this one
   pins what it builds against - which is also what makes `SpecificationDriftTests` mean something.
+
+**Phase 9 — done: the gaps a review found.** Each has a test that fails without its fix.
+
+* **A role is not a scope.** The contract pool checked that a caller was *a* manufacturer, not whose:
+  any OEM could list, collect and re-prioritize the contracts of anybody's car. Everything about one
+  vehicle now asks for its WMI, and `lookupContract` for the provider or the WMI.
+* **A valid signature is not a trusted one.** The pool verified the signature under whatever
+  certificate came with it. `IContractDataCodec.TryReadSigner` now hands that certificate and its
+  sub-CAs over, and the pool validates them against the admitted V2G roots - which is why the root
+  store is a mandatory constructor argument. The recorded CPS root is the one that was found, not the
+  one the request names. *Still open:* any leaf under a V2G root passes. ISO 15118 marks a provisioning
+  service's certificate with `DC=CPS`, which the test PKI does not issue yet.
+* **An EMAID belongs to one car, and the store is what enforces it**, atomically. Checking first and
+  writing afterwards was a race, and one of the two callers did not check at all.
+* **An endpoint without a scope hears about trust anchors and nothing else.** Empty used to mean
+  everything. Vehicle events that name no contract still reach every mobility operator that has a
+  scope; narrowing them to those with a contract for that car would need the pool to say who had one.
+* **Webhooks go over HTTPS to addresses on the internet.** The URL is the partner's choice and the
+  connection is made from inside the operator's network. The name is looked up, checked, and the
+  connection made to that very address, so the answer cannot change in between.
+* **The chain validator honours path length and key usage**; without the former, whoever holds the
+  lowest sub-CA's key could grow authorities of their own under it.
+* **OCSP answers have to be recent and made for the question**: a nonce, and the validity period for
+  responders that send none. Responders an authority delegated to are accepted, which real PKIs need -
+  if that authority issued their certificate, and issued it for signing OCSP answers.
 
 ## 9. Decisions taken (overridable)
 

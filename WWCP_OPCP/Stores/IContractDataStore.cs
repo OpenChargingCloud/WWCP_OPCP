@@ -25,16 +25,31 @@ namespace cloud.charging.open.protocols.opcp
 {
 
     /// <summary>
+    /// What happened when a contract was filed.
+    /// </summary>
+    /// <param name="Contract">The contract as the pool now holds it.</param>
+    /// <param name="Replaced">Whether it took the place of one already there.</param>
+    public sealed record ContractDataStored(SignedContractData  Contract,
+                                            Boolean             Replaced);
+
+
+    /// <summary>
     /// Where a Contract Certificate Pool keeps the contracts waiting to be installed.
     /// </summary>
     public interface IContractDataStore
     {
 
         /// <summary>
-        /// Store a contract, replacing whatever was there under the same EMAID.
+        /// Store a contract, replacing whatever the same vehicle had under the same EMAID.
         /// </summary>
         /// <param name="ContractData">Signed contract data.</param>
-        Task<SignedContractData> Add(SignedContractData ContractData);
+        /// <returns>
+        /// What was stored, or null when the EMAID already belongs to another vehicle. Letting a
+        /// second car claim it would take the contract away from the first one. The check belongs
+        /// here rather than with the callers, because only the store can make it and act on it
+        /// without anything happening in between.
+        /// </returns>
+        Task<ContractDataStored?> Add(SignedContractData ContractData);
 
         /// <summary>
         /// Return the contract with the given EMAID, or null.
@@ -96,6 +111,12 @@ namespace cloud.charging.open.protocols.opcp
 
         private readonly ConcurrentDictionary<EMA_Id, SignedContractData> contracts = [];
 
+        /// <summary>
+        /// Held by everything that decides what to write from what is already there: whose an
+        /// EMAID is, and which of a vehicle's contracts is its default.
+        /// </summary>
+        private readonly Lock                                             writing   = new ();
+
         #endregion
 
         #region Properties
@@ -112,24 +133,33 @@ namespace cloud.charging.open.protocols.opcp
         #region Add           (ContractData)
 
         /// <summary>
-        /// Store a contract, replacing whatever was there under the same EMAID.
+        /// Store a contract, replacing whatever the same vehicle had under the same EMAID.
         /// </summary>
         /// <param name="ContractData">Signed contract data.</param>
-        public Task<SignedContractData> Add(SignedContractData ContractData)
+        /// <returns>What was stored, or null when the EMAID already belongs to another vehicle.</returns>
+        public Task<ContractDataStored?> Add(SignedContractData ContractData)
         {
 
-            contracts.TryGetValue(ContractData.EMAId, out var previous);
+            lock (writing)
+            {
 
-            // The first contract a vehicle gets is its default. A replacement keeps whatever
-            // the one it replaced was.
-            var isDefault = previous?.IsDefault
-                                ?? !contracts.Values.Any(contract => contract.PCID == ContractData.PCID);
+                contracts.TryGetValue(ContractData.EMAId, out var previous);
 
-            var stored    = ContractData.With(IsDefault: isDefault);
+                if (previous is not null && previous.PCID != ContractData.PCID)
+                    return Task.FromResult<ContractDataStored?>(null);
 
-            contracts[ContractData.EMAId] = stored;
+                // The first contract a vehicle gets is its default. A replacement keeps whatever
+                // the one it replaced was.
+                var isDefault = previous?.IsDefault
+                                    ?? !contracts.Values.Any(contract => contract.PCID == ContractData.PCID);
 
-            return Task.FromResult(stored);
+                var stored    = ContractData.With(IsDefault: isDefault);
+
+                contracts[ContractData.EMAId] = stored;
+
+                return Task.FromResult<ContractDataStored?>(new ContractDataStored(stored, previous is not null));
+
+            }
 
         }
 
@@ -191,15 +221,20 @@ namespace cloud.charging.open.protocols.opcp
         public Task<Boolean> SetDefault(PCID PCID, EMA_Id EMAId)
         {
 
-            if (!contracts.TryGetValue(EMAId, out var contract) || contract.PCID != PCID)
-                return Task.FromResult(false);
+            lock (writing)
+            {
 
-            foreach (var other in contracts.Values.Where(other => other.PCID == PCID && other.IsDefault))
-                contracts[other.EMAId] = other.With(IsDefault: false);
+                if (!contracts.TryGetValue(EMAId, out var contract) || contract.PCID != PCID)
+                    return Task.FromResult(false);
 
-            contracts[EMAId] = contract.With(IsDefault: true);
+                foreach (var other in contracts.Values.Where(other => other.PCID == PCID && other.IsDefault))
+                    contracts[other.EMAId] = other.With(IsDefault: false);
 
-            return Task.FromResult(true);
+                contracts[EMAId] = contract.With(IsDefault: true);
+
+                return Task.FromResult(true);
+
+            }
 
         }
 
@@ -216,12 +251,16 @@ namespace cloud.charging.open.protocols.opcp
         /// and the manufacturer is notified rather than the pool quietly promoting another.
         /// </remarks>
         public Task<SignedContractData?> Remove(EMA_Id EMAId)
-
-            => Task.FromResult(
-                   contracts.TryRemove(EMAId, out var contract)
-                       ? contract
-                       : null
-               );
+        {
+            lock (writing)
+            {
+                return Task.FromResult(
+                           contracts.TryRemove(EMAId, out var contract)
+                               ? contract
+                               : null
+                       );
+            }
+        }
 
         #endregion
 
@@ -236,9 +275,12 @@ namespace cloud.charging.open.protocols.opcp
 
             var removed = new List<SignedContractData>();
 
-            foreach (var contract in contracts.Values.Where(contract => contract.PCID == PCID).ToArray())
-                if (contracts.TryRemove(contract.EMAId, out var gone))
-                    removed.Add(gone);
+            lock (writing)
+            {
+                foreach (var contract in contracts.Values.Where(contract => contract.PCID == PCID).ToArray())
+                    if (contracts.TryRemove(contract.EMAId, out var gone))
+                        removed.Add(gone);
+            }
 
             return Task.FromResult<IEnumerable<SignedContractData>>(removed);
 

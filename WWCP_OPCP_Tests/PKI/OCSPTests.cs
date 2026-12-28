@@ -17,7 +17,15 @@
 
 #region Usings
 
+using Org.BouncyCastle.Asn1.X509;
+using Org.BouncyCastle.Crypto;
+using Org.BouncyCastle.Crypto.Operators;
+using Org.BouncyCastle.Math;
+using Org.BouncyCastle.Ocsp;
+using Org.BouncyCastle.X509;
+
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+using org.GraphDefined.Vanaheimr.Hermod.PKI;
 
 using cloud.charging.open.protocols.opcp.Tests.Infrastructure;
 
@@ -272,6 +280,205 @@ namespace cloud.charging.open.protocols.opcp.Tests.PKI
                 Assert.That(after.IsValid,   Is.False);
                 Assert.That(after.Reason,    Does.Contain("revoked"));
             });
+
+        }
+
+        #endregion
+
+        #region An_answer_recorded_earlier_is_not_believed()
+
+        /// <summary>
+        /// A certificate was good, somebody kept the answer, and the certificate was revoked.
+        /// Played back, that answer is still genuine and still about the right certificate.
+        /// </summary>
+        [Test]
+        public void An_answer_recorded_earlier_is_not_believed()
+        {
+
+            var vehicle    = NewVehicle().Certificate;
+            var issuer     = pki.OEMSubCA2.Certificate;
+
+            var first      = new Byte[32];
+            var second     = new Byte[32];
+            second[0]      = 1;
+
+            var recorded   = oemResponder.Respond(OCSPClient.CreateRequest(vehicle, issuer, first));
+
+            var fresh      = OCSPClient.ReadResponse(recorded, vehicle, issuer, first);
+            var replayed   = OCSPClient.ReadResponse(recorded, vehicle, issuer, second);
+
+            Assert.Multiple(() => {
+                Assert.That(fresh.   IsGood,  Is.True, fresh.Reason);
+                Assert.That(replayed.Status,  Is.EqualTo(OCSPCertificateStatus.Unknown));
+                Assert.That(replayed.Reason,  Does.Contain("different question"));
+            });
+
+        }
+
+        #endregion
+
+        #region An_answer_is_only_believed_while_it_is_valid()
+
+        /// <summary>
+        /// Responders that prepare their answers in advance send no nonce. What limits a replay
+        /// then is the period the answer itself says it is good for.
+        /// </summary>
+        [Test]
+        public void An_answer_is_only_believed_while_it_is_valid()
+        {
+
+            var vehicle   = NewVehicle().Certificate;
+            var issuer    = pki.OEMSubCA2;
+            var now       = DateTimeOffset.UtcNow;
+
+            OCSPResult Read(DateTimeOffset thisUpdate, DateTimeOffset? nextUpdate)
+                => OCSPClient.ReadResponse(
+                       Answer(vehicle, issuer.Certificate, issuer.PrivateKey, issuer.Certificate, thisUpdate, nextUpdate),
+                       vehicle, issuer.Certificate, new Byte[32], now
+                   );
+
+            Assert.Multiple(() => {
+
+                Assert.That(Read(now.AddHours(-20), now.AddHours(  4)).IsGood,  Is.True,  "prepared this morning, valid until tonight");
+                Assert.That(Read(now.AddHours(-20), now.AddHours( -4)).IsGood,  Is.False, "out of date");
+                Assert.That(Read(now.AddHours(  2), now.AddHours(  4)).IsGood,  Is.False, "from the future");
+
+                Assert.That(Read(now.AddMinutes(-10), null).           IsGood,  Is.True,  "no end stated, but recent");
+                Assert.That(Read(now.AddDays   (-10), null).           IsGood,  Is.False, "no end stated, and old");
+
+            });
+
+        }
+
+        #endregion
+
+        #region A_responder_the_authority_appointed_may_answer_for_it()
+
+        /// <summary>
+        /// How real authorities run it: their own key stays offline, and a responder signs with a
+        /// certificate issued for exactly that.
+        /// </summary>
+        [Test]
+        public void A_responder_the_authority_appointed_may_answer_for_it()
+        {
+
+            var vehicle      = NewVehicle().Certificate;
+            var issuer       = pki.OEMSubCA2;
+            var nonce        = new Byte[32];
+            var key          = PKIFactory.GenerateECCKeyPair("secp256r1");
+
+            var appointed    = new OCSPResponder(issuer.Certificate, key.Private,
+                                                 ResponderCertificate(key.Public, issuer, KeyPurposeID.id_kp_OCSPSigning));
+
+            var question     = OCSPClient.CreateRequest(vehicle, issuer.Certificate, nonce);
+
+            var good         = OCSPClient.ReadResponse(appointed.Respond(question), vehicle, issuer.Certificate, nonce);
+
+            appointed.Revoke(vehicle, RevocationReason.KeyCompromise);
+
+            var revoked      = OCSPClient.ReadResponse(appointed.Respond(question), vehicle, issuer.Certificate, nonce);
+
+            Assert.Multiple(() => {
+                Assert.That(good.   IsGood,     Is.True, good.   Reason);
+                Assert.That(revoked.IsRevoked,  Is.True, revoked.Reason);
+            });
+
+        }
+
+        #endregion
+
+        #region Nobody_else_may_answer_for_an_authority()
+
+        /// <summary>
+        /// Two that look almost right: another vehicle of the same manufacturer, whose certificate
+        /// the authority did issue but not for this, and a responder of a different authority.
+        /// </summary>
+        [Test]
+        public void Nobody_else_may_answer_for_an_authority()
+        {
+
+            var vehicle    = NewVehicle().Certificate;
+            var issuer     = pki.OEMSubCA2;
+            var another    = NewVehicle("ECD22222222222222");
+            var key        = PKIFactory.GenerateECCKeyPair("secp256r1");
+            var elsewhere  = ResponderCertificate(key.Public, pki.CPOSubCA2, KeyPurposeID.id_kp_OCSPSigning);
+            var now        = DateTimeOffset.UtcNow;
+
+            var byVehicle  = OCSPClient.ReadResponse(
+                                 Answer(vehicle, issuer.Certificate, another.PrivateKey, another.Certificate, now, now.AddHours(1)),
+                                 vehicle, issuer.Certificate, new Byte[32]
+                             );
+
+            var byOther    = OCSPClient.ReadResponse(
+                                 Answer(vehicle, issuer.Certificate, key.Private, elsewhere, now, now.AddHours(1)),
+                                 vehicle, issuer.Certificate, new Byte[32]
+                             );
+
+            Assert.Multiple(() => {
+                Assert.That(byVehicle.Status,  Is.EqualTo(OCSPCertificateStatus.Unknown));
+                Assert.That(byOther.  Status,  Is.EqualTo(OCSPCertificateStatus.Unknown));
+                Assert.That(byVehicle.Reason,  Does.Contain("not signed by the issuing authority"));
+                Assert.That(byOther.  Reason,  Does.Contain("not signed by the issuing authority"));
+            });
+
+        }
+
+        #endregion
+
+
+        #region (private, static) Answer(Certificate, Issuer, Key, Signer, ThisUpdate, NextUpdate)
+
+        /// <summary>
+        /// "Good", without a nonce, for any period and from anybody.
+        /// </summary>
+        private static Byte[] Answer(PnCCertificate          Certificate,
+                                     PnCCertificate          Issuer,
+                                     AsymmetricKeyParameter  Key,
+                                     PnCCertificate          Signer,
+                                     DateTimeOffset          ThisUpdate,
+                                     DateTimeOffset?         NextUpdate)
+        {
+
+            var responses = new BasicOcspRespGenerator(Signer.BouncyCastleCertificate.GetPublicKey());
+
+            responses.AddResponse(OCSPResponder.CertificateIDOf(Certificate, Issuer),
+                                  CertificateStatus.Good,
+                                  ThisUpdate. UtcDateTime,
+                                  NextUpdate?.UtcDateTime,
+                                  null);
+
+            return new OCSPRespGenerator().Generate(
+                       OCSPRespGenerator.Successful,
+                       responses.Generate("SHA256withECDSA", Key, [ Signer.BouncyCastleCertificate ], ThisUpdate.UtcDateTime)
+                   ).GetEncoded();
+
+        }
+
+        #endregion
+
+        #region (private, static) ResponderCertificate(PublicKey, Issuer, Purpose)
+
+        /// <summary>
+        /// Hermod's factory issues no certificates for this purpose, so this one is made by hand.
+        /// </summary>
+        private static PnCCertificate ResponderCertificate(AsymmetricKeyParameter  PublicKey,
+                                                           IssuedCertificate       Issuer,
+                                                           KeyPurposeID            Purpose)
+        {
+
+            var generator = new X509V3CertificateGenerator();
+
+            generator.SetSerialNumber(BigInteger.ValueOf(4711));
+            generator.SetSubjectDN   (new X509Name("CN=OCSP Responder"));
+            generator.SetIssuerDN    (Issuer.Certificate.BouncyCastleCertificate.SubjectDN);
+            generator.SetNotBefore   (DateTime.UtcNow.AddDays(-1));
+            generator.SetNotAfter    (DateTime.UtcNow.AddDays(30));
+            generator.SetPublicKey   (PublicKey);
+            generator.AddExtension   (X509Extensions.ExtendedKeyUsage, false, new ExtendedKeyUsage(Purpose));
+
+            return PnCCertificate.From(
+                       generator.Generate(new Asn1SignatureFactory("SHA256withECDSA", Issuer.PrivateKey))
+                   );
 
         }
 
