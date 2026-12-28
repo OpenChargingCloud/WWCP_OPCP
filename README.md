@@ -69,7 +69,19 @@ The `LiveHubject` category is the exception — those tests talk to a real ecosy
 `OPCP_BASE_URL`, `OPCP_CLIENT_ID` and `OPCP_CLIENT_SECRET` from the environment; they are excluded by
 default and marked `[Explicit]` on top of that.
 
-Both of those run on every push and pull request, on Windows and on Debian 13 — the same two legs
+The codec for the messages vehicles really speak is a solution of its own, because it is generated from
+the schemas of ISO 15118. Those are ISO's and in no repository. Fetching them means accepting ISO's
+license, which nobody can do for you, so read what the script says first:
+
+```bash
+bash libs/WWCP_ISO15118/tools/download-schemas.sh
+```
+
+```bash
+dotnet test WWCP_OPCP.ISO15118.slnx --filter "TestCategory!=LiveHubject"
+```
+
+All of this runs on every push and pull request, on Windows and on Debian 13 — the same two legs
 Hermod and Styx are gated on, since everything here is certificates and the two platforms do not
 build and validate chains the same way.
 
@@ -101,6 +113,9 @@ var rcp     = new RCP_HTTPAPI(server, AccessTokenValidator: validator);
 var pcp     = new PCP_HTTPAPI(server, rcp.Store, AccessTokenValidator: validator);
 var ccp     = new CCP_HTTPAPI(server, rcp.Store, AccessTokenValidator: validator);
 
+// With WWCP_OPCP_ISO15118 the pool and the provisioning service speak to real vehicles:
+//   new CCP_HTTPAPI(server, rcp.Store, Codec: new ISO15118ContractDataCodec(), ...)
+
 ccp.AttachTo(pcp);   // a vehicle that loses its certificate loses its contracts
 
 await using var cleaner = new PoolCleaner([ rcp, pcp, ccp ]);
@@ -121,14 +136,18 @@ the OAuth2 client secret before anything is written, and leaves bodies out entir
 ### Scope
 
 The ISO 15118 payloads OPCP carries — `CertificateInstallationReq` / `-Res` and the signed contract
-data — travel as opaque base64 on the wire, and this library treats them that way, behind interfaces
-that a real EXI and XMLDSig implementation can be plugged into. That implementation exists, as
-[WWCP_ISO15118](https://github.com/OpenChargingCloud/WWCP_ISO15118); it is not a dependency here,
-because nothing in OPCP itself needs to look inside those blobs.
+data — travel as opaque base64 on the wire, and `WWCP_OPCP` treats them that way, behind
+`IContractDataCodec`. **Its default is a test container that no vehicle can read.** For real ones, hand
+the services an `ISO15118ContractDataCodec` from `WWCP_OPCP_ISO15118`, which puts the EXI codec and the
+XML signatures of [WWCP_ISO15118](https://github.com/OpenChargingCloud/WWCP_ISO15118) there.
 
-The contract's private key inside them is wrapped as ISO 15118-2 has it for secp256r1, checked against
-values from other software. For secp521r1 (ISO 15118-20) and Ed448 no other implementation was at hand
-to check against; `ContractKeyCrypto` says what is assumed.
+| | ISO 15118-2, secp256r1 | ISO 15118-20, secp521r1 | Ed448 |
+|---|---|---|---|
+| Messages and signatures | checked against those of Hubject's service | as the standard has them, checked against WWCP_ISO15118 only | refused |
+| Wrapping of the contract key | checked against values from other software | as the standard has it, checked against values from other software | test container only |
+
+The codec checks that a request was signed with the key of the certificate in it, not that a
+manufacturer issued that certificate.
 
 Currently not in scope:
  - persistence — the pools keep their state in memory, behind store interfaces

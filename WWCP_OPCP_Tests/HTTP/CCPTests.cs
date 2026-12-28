@@ -140,6 +140,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                                  new WrappedContractKey(contractData!.ContractSignatureEncryptedPrivateKey,
                                                         contractData.DHPublicKey),
                                  vehicle.PrivateKey,
+                                 vehicle.Certificate,
                                  contractData.ContractCertificate
                              );
 
@@ -156,6 +157,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                                       new WrappedContractKey(contractData.ContractSignatureEncryptedPrivateKey,
                                                              contractData.DHPublicKey),
                                       otherCar.PrivateKey,
+                                      otherCar.Certificate,
                                       contractData.ContractCertificate),
                             Throws.InstanceOf<CryptographicException>(),
                             "Only the car the contract was wrapped for can unwrap it.");

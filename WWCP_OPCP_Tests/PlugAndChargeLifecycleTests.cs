@@ -188,6 +188,7 @@ namespace cloud.charging.open.protocols.opcp.Tests
             var contract      = pki.IssueContractCertificate(emaId, OwnPKI: true);
 
             var wrapped       = ContractKeyCrypto.Wrap(contract.PrivateKey,
+                                                       contract.Certificate,
                                                        fetched.Data!.VehicleCertificate);
 
             var contractSubCAs = contract.SubCAs.ToArray();
@@ -265,6 +266,7 @@ namespace cloud.charging.open.protocols.opcp.Tests
                                    new WrappedContractKey(contractData!.ContractSignatureEncryptedPrivateKey,
                                                           contractData.DHPublicKey),
                                    vehicleKeyPair.Private,
+                                   vehicleChain[0],
                                    contractData.ContractCertificate
                                );
 

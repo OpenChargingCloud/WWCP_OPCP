@@ -1,0 +1,210 @@
+/*
+ * Copyright (c) 2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * This file is part of WWCP OPCP <https://github.com/OpenChargingCloud/WWCP_OPCP>
+ *
+ * Licensed under the Affero GPL license, Version 3.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.gnu.org/licenses/agpl.html
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#region Usings
+
+using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+
+using cloud.charging.open.protocols.opcp.Tests.Infrastructure;
+
+#endregion
+
+namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
+{
+
+    /// <summary>
+    /// A contract on its way through the whole ecosystem and into a vehicle, in the messages vehicles
+    /// really speak: issued and signed by the provisioning service, filed in the pool, asked for in
+    /// EXI, and opened by a car that has none of our code in it.
+    /// </summary>
+    [TestFixture("ISO 15118-2")]
+    [TestFixture("ISO 15118-20")]
+    public class InstallationLifecycleTests(String Generation) : AOPCPEcosystemTests
+    {
+
+        #region Data
+
+        private static readonly PCID    pcid   = PCID.  Parse("ECD12345671234567");
+        private static readonly EMA_Id  emaId  = EMA_Id.Parse("DEECD123456789");
+
+        private readonly Boolean isISO15118_20 = Generation == "ISO 15118-20";
+
+        private TestVehicle vehicle = null!;
+
+        protected override IContractDataCodec?  Codec
+            => new ISO15118ContractDataCodec();
+
+        protected override PnCTestPKI           NewPKI()
+            => new (isISO15118_20 ? SignatureAlgorithm.secp521r1 : SignatureAlgorithm.secp256r1);
+
+        protected override XSD_MsgDefNamespace  MsgDefNamespace
+            => isISO15118_20 ? XSD_MsgDefNamespace.ISO15118_20 : XSD_MsgDefNamespace.ISO15118_2;
+
+
+        [SetUp]
+        public async Task PublishVehicle()
+        {
+
+            var provisioning = pki.IssueProvisioningCertificate(pcid);
+
+            vehicle = new TestVehicle(provisioning);
+
+            await SeedRootCertificates();
+
+            await NewPCPClient([ OPCPRole.OEM ], [ WMI.Parse("ECD") ]).AddOEMProvCert(
+                      new ProvisioningCertificate(provisioning.Certificate,
+                                                  pki.OEMSubCA1.Certificate,
+                                                  pki.OEMSubCA2.Certificate));
+
+        }
+
+        [TearDown]
+        public async Task RemoveContract()
+            => await ccpAPI.Store.Remove(emaId);
+
+
+        private CCP_HTTPClient ChargePointOperator()
+            => new (baseURL, TokenFor([ OPCPRole.CPO ]));
+
+        private CPS_HTTPClient MobilityOperator()
+            => new (baseURL, TokenFor([ OPCPRole.MO_V2GPKI ], null, [ emaId.ProviderId ]));
+
+        private Byte[] Request(PnCCertificate Root)
+            => isISO15118_20
+                   ? vehicle.Request_20(Root)
+                   : vehicle.Request_2 (Root);
+
+        private String Install(Byte[] Response)
+            => isISO15118_20
+                   ? vehicle.Install_20(Response)
+                   : vehicle.Install_2 (Response);
+
+        #endregion
+
+
+        #region A_contract_makes_it_from_the_operator_into_the_vehicle()
+
+        [Test]
+        public async Task A_contract_makes_it_from_the_operator_into_the_vehicle()
+        {
+
+            var generated = await MobilityOperator().GenerateSignedContractData(
+                                      emaId,
+                                      pcid,
+                                      DateTimeOffset.UtcNow,
+                                      DateTimeOffset.UtcNow.AddYears(1),
+                                      MsgDefNamespace
+                                  );
+
+            Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
+
+            var installed = await ChargePointOperator().GetSignedContractData(Request(pki.V2GRoot.Certificate), MsgDefNamespace);
+
+            Assert.That(installed.IsSuccess,        Is.True, installed.Error?.ToString());
+            Assert.That(installed.Data!.Installed,  Is.True);
+            Assert.That(EMA_Id.Parse(Install(installed.Data.CertificateInstallationRes)),  Is.EqualTo(emaId));
+
+        }
+
+        #endregion
+
+        #region A_contract_of_another_generation_is_not_offered()
+
+        /// <summary>
+        /// The car would get a message it cannot read, and the station relaying it could not tell why.
+        /// </summary>
+        [Test]
+        public async Task A_contract_of_another_generation_is_not_offered()
+        {
+
+            var generated = await MobilityOperator().GenerateSignedContractData(
+                                      emaId,
+                                      pcid,
+                                      DateTimeOffset.UtcNow,
+                                      DateTimeOffset.UtcNow.AddYears(1),
+                                      MsgDefNamespace
+                                  );
+
+            Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
+
+            // The same vehicle by name, with the key of the other generation.
+            var otherPKI   = new PnCTestPKI(isISO15118_20 ? SignatureAlgorithm.secp256r1 : SignatureAlgorithm.secp521r1);
+            var other      = new TestVehicle(otherPKI.IssueProvisioningCertificate(pcid));
+            var root       = pki.V2GRoot.Certificate;
+
+            var installed  = await ChargePointOperator().GetSignedContractData(
+                                       isISO15118_20
+                                           ? other.Request_2 (root)
+                                           : other.Request_20(root)
+                                   );
+
+            Assert.That(installed.Data?.Installed,  Is.False, installed.Error?.ToString());
+
+        }
+
+        #endregion
+
+        #region A_vehicle_that_trusts_another_root_gets_nothing()
+
+        [Test]
+        public async Task A_vehicle_that_trusts_another_root_gets_nothing()
+        {
+
+            Assert.That((await MobilityOperator().GenerateSignedContractData(
+                                   emaId,
+                                   pcid,
+                                   DateTimeOffset.UtcNow,
+                                   DateTimeOffset.UtcNow.AddYears(1),
+                                   MsgDefNamespace
+                               )).IsSuccess,  Is.True);
+
+            var installed = await ChargePointOperator().GetSignedContractData(Request(pki.UntrustedRoot.Certificate), MsgDefNamespace);
+
+            Assert.That(installed.Data?.Installed,  Is.False, installed.Error?.ToString());
+
+        }
+
+        #endregion
+
+        #region A_contract_for_the_wrong_generation_is_refused_with_a_reason()
+
+        [Test]
+        public async Task A_contract_for_the_wrong_generation_is_refused_with_a_reason()
+        {
+
+            var generated = await MobilityOperator().GenerateSignedContractData(
+                                      emaId,
+                                      pcid,
+                                      DateTimeOffset.UtcNow,
+                                      DateTimeOffset.UtcNow.AddYears(1),
+                                      isISO15118_20
+                                          ? XSD_MsgDefNamespace.ISO15118_2
+                                          : XSD_MsgDefNamespace.ISO15118_20
+                                  );
+
+            Assert.Multiple(() => {
+                Assert.That(generated.IsSuccess,              Is.False);
+                Assert.That(generated.HTTPResponse?.HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.BadRequest));
+            });
+
+        }
+
+        #endregion
+
+    }
+
+}

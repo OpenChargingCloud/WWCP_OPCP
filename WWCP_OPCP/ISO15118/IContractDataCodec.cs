@@ -38,11 +38,32 @@ namespace cloud.charging.open.protocols.opcp
     /// <param name="PrioritizedEMAIds">The contracts the vehicle would prefer, most preferred first.</param>
     /// <param name="MaximumContractCertificateChains">How many contracts the vehicle can take.</param>
     /// <param name="SessionId">The session the request was made in, which the response has to repeat.</param>
+    /// <param name="XSDMsgDefNamespace">
+    /// The generation of ISO 15118 the vehicle speaks, when the request says so. The answer has to be in
+    /// the same one, and so has the contract: a vehicle can read no other.
+    /// </param>
     public sealed record CertificateInstallationRequest(PCID                                PCID,
                                                         IEnumerable<V2GRootCertificateId>   RootCertificateIds,
                                                         IEnumerable<EMA_Id>                 PrioritizedEMAIds,
                                                         Byte                                MaximumContractCertificateChains   = 1,
-                                                        Byte[]?                             SessionId                          = null);
+                                                        Byte[]?                             SessionId                          = null,
+                                                        XSD_MsgDefNamespace?                XSDMsgDefNamespace                 = null)
+    {
+
+        /// <summary>
+        /// Whether a vehicle that asked like this can read what is written in the given generation of
+        /// ISO 15118.
+        /// </summary>
+        /// <param name="Namespace">The generation a contract was signed for.</param>
+        public Boolean CanRead(XSD_MsgDefNamespace Namespace)
+
+            => !XSDMsgDefNamespace.HasValue                    ||
+                XSDMsgDefNamespace.Value == Namespace          ||
+
+                // One generation under two names.
+               (XSDMsgDefNamespace.Value.IsISO15118_20 && Namespace.IsISO15118_20);
+
+    }
 
 
     /// <summary>
@@ -115,10 +136,10 @@ namespace cloud.charging.open.protocols.opcp
     /// an EXI codec.
     /// </para>
     /// <para>
-    /// The real one is a matter of implementing this interface over
-    /// <see href="https://github.com/OpenChargingCloud/WWCP_ISO15118">WWCP_ISO15118</see>, whose
-    /// EXI codec and XMLDSig support are exactly what is missing. Nothing above this interface
-    /// changes when that happens, which is the point of it being here.
+    /// The real one is <c>ISO15118ContractDataCodec</c> in WWCP_OPCP_ISO15118, over the EXI codec and
+    /// the XMLDSig support of <see href="https://github.com/OpenChargingCloud/WWCP_ISO15118">WWCP_ISO15118</see>.
+    /// It is a project of its own because that codec is generated from the schemas of ISO 15118, which
+    /// nobody may redistribute: this library builds without them, and that one does not.
     /// </para>
     /// </remarks>
     public interface IContractDataCodec
@@ -151,12 +172,18 @@ namespace cloud.charging.open.protocols.opcp
         /// The intermediates between the signer and its V2G root. They travel with the signature,
         /// because whoever verifies it knows the root and nothing in between.
         /// </param>
+        /// <param name="XSDMsgDefNamespace">The generation of ISO 15118 to sign for, when it is stated.</param>
+        /// <exception cref="NotSupportedException">
+        /// When ISO 15118 has no way to transport this: keys on a curve the given generation does not
+        /// use, a chain that is too long, or fields that are not as long as they have to be.
+        /// </exception>
         Byte[] SignContractData(ContractData                  ContractData,
                                 EMA_Id                        EMAId,
                                 PCID?                         PCID,
                                 PnCCertificate                SignerCertificate,
                                 AsymmetricKeyParameter        SigningKey,
-                                IEnumerable<PnCCertificate>?  SignerSubCAs   = null);
+                                IEnumerable<PnCCertificate>?  SignerSubCAs         = null,
+                                XSD_MsgDefNamespace?          XSDMsgDefNamespace   = null);
 
         /// <summary>
         /// Verify the signature of signed contract data, and say who made it.
@@ -195,7 +222,10 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         /// <param name="Reason">Why nothing could be installed.</param>
         /// <param name="SessionId">The ISO 15118 session the response belongs to, when it is known.</param>
-        Byte[] EncodeNegativeResponse(String Reason, Byte[]? SessionId = null);
+        /// <param name="XSDMsgDefNamespace">The generation of ISO 15118 the vehicle asked in, when it is known.</param>
+        Byte[] EncodeNegativeResponse(String                Reason,
+                                      Byte[]?               SessionId            = null,
+                                      XSD_MsgDefNamespace?  XSDMsgDefNamespace   = null);
 
         /// <summary>
         /// Read the contract data out of what the contract provisioning service signed.

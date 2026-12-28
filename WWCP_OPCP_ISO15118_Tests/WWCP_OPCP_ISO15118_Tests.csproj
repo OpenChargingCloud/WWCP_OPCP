@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>preview</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>cloud.charging.open.protocols.opcp.ISO15118.Tests</RootNamespace>
+    <AssemblyName>WWCP_OPCP_ISO15118_Tests</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="NUnit" Version="5.0.0" />
+    <PackageReference Include="NUnit3TestAdapter" Version="6.3.1" />
+    <PackageReference Include="NUnit.Analyzers" Version="4.15.0">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="NUnit.Framework" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\WWCP_OPCP_ISO15118\WWCP_OPCP_ISO15118.csproj" />
+
+    <!-- The ecosystem to install contracts in. -->
+    <ProjectReference Include="..\WWCP_OPCP_Tests\WWCP_OPCP_Tests.csproj" />
+
+    <!-- The vehicle: its half of ISO 15118 is not ours, which is what makes it worth asking. -->
+    <ProjectReference Include="..\libs\WWCP_ISO15118\WWCP_ISO15118_Session\WWCP_ISO15118_Session.csproj" />
+  </ItemGroup>
+
+</Project>

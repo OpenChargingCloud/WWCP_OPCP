@@ -65,7 +65,7 @@ jobs:
         if: runner.os == 'Linux'
         run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git libicu76 libssl3t64 libstdc++6 tzdata
 
-      # Three of the four submodules are pinned by their SSH URL, because that is
+      # Four of the five submodules are pinned by their SSH URL, because that is
       # how they are pushed to. A runner has no key, so the same public
       # repositories are fetched over HTTPS instead — rewritten here rather than
       # in .gitmodules, so that a developer's own clone keeps pushing the way it
@@ -74,8 +74,8 @@ jobs:
         run: git config --global url."https://github.com/".insteadOf "git@github.com:"
 
       # Unlike the Hermod gate, this one *pins* what it builds against: Hermod,
-      # Styx, MetrologicalCBOR.NET (which Styx expects as a sibling directory)
-      # and the specification are submodules, so a breaking change in any
+      # Styx, MetrologicalCBOR.NET (which Styx expects as a sibling directory),
+      # WWCP_ISO15118 and the specification are submodules, so a breaking change in any
       # of them turns this red only when somebody moves the pointer. Which is
       # also the point of SpecificationDriftTests — moving the OPCP pointer is
       # the only signal that the specification text changed, and that test turns
@@ -122,4 +122,119 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: test-results-${{ matrix.leg }}
+          path: artifacts/*.trx
+
+
+  # ---------------------------------------------------------------------------
+  # The ISO 15118 schemas, which the codec in the job below is generated from.
+  #
+  # They are in no repository: they are ISO's, published under a licence that
+  # grants use and not redistribution. The same job as in EVCLI, CSMSCLI and
+  # ChargingStationCLI. Fetched once per run and handed to both legs, and the
+  # cache means a run only reaches ISO's server when the script has changed.
+  #
+  # The job above needs none of this, and must not: a fresh clone of the
+  # library has to build without them.
+  # ---------------------------------------------------------------------------
+  schemas:
+    runs-on: ubuntu-latest
+    container: debian:13
+    steps:
+
+      - name: Install prerequisites
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git unzip && git config --global --add safe.directory '*'
+
+      - name: Fetch the submodules over HTTPS
+        run: git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+      - uses: actions/checkout@v7
+
+      # Only this one, and at the commit pinned here: the layout that matters is
+      # the one that commit was written against.
+      - name: The ISO 15118 submodule, at the commit pinned here
+        run: git submodule update --init --depth 1 libs/WWCP_ISO15118
+
+      - name: Schemas fetched for this version of the script before
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: schemas.tar.gz
+          key: iso15118-schemas-ignored-only-${{ hashFiles('libs/WWCP_ISO15118/tools/download-schemas.sh') }}
+
+      # The files git ignores in every Schemas/ directory, and those alone: the
+      # tracked README.md in each of them would overwrite the CRLF checkout of
+      # the Windows leg.
+      - name: Fetch them from ISO
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          bash libs/WWCP_ISO15118/tools/download-schemas.sh
+          ( cd libs/WWCP_ISO15118 && git ls-files --others --ignored --exclude-standard -- $(find . -type d -name Schemas | sort) ) | sed 's#^#libs/WWCP_ISO15118/#' > schemas.list
+          test -s schemas.list
+          tar -czf schemas.tar.gz -T schemas.list
+          rm schemas.list
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: iso15118-schemas
+          path: schemas.tar.gz
+          # Read by the next job of the same run, and by nothing else.
+          retention-days: 1
+
+
+  # ---------------------------------------------------------------------------
+  # The codec for the messages vehicles really speak, on the same two legs as
+  # the library.
+  # ---------------------------------------------------------------------------
+  iso15118:
+    needs: schemas
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            leg: windows-latest
+          - os: ubuntu-latest
+            container: debian:13
+            leg: debian-13-container
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+
+      - name: Install git and .NET prerequisites (Debian container)
+        if: runner.os == 'Linux'
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git libicu76 libssl3t64 libstdc++6 tzdata
+
+      - name: Fetch the submodules over HTTPS
+        run: git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: iso15118-schemas
+
+      - name: Put the schemas where the build expects them
+        shell: bash
+        run: |
+          tar -xzf schemas.tar.gz
+          rm schemas.tar.gz
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Build
+        run: dotnet build WWCP_OPCP.ISO15118.slnx --configuration Release
+
+      - name: Test the codec
+        timeout-minutes: 10
+        run: dotnet test WWCP_OPCP_ISO15118_Tests/WWCP_OPCP_ISO15118_Tests.csproj --configuration Release --no-build --logger "console;verbosity=normal" --logger "trx;LogFileName=iso15118-${{ matrix.leg }}.trx" --results-directory artifacts
+
+      - name: Upload test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-iso15118-${{ matrix.leg }}
           path: artifacts/*.trx

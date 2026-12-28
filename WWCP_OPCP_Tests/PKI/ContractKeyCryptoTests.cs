@@ -17,6 +17,7 @@
 
 #region Usings
 
+using System.Text;
 using System.Security.Cryptography;
 
 using Newtonsoft.Json.Linq;
@@ -80,8 +81,8 @@ namespace cloud.charging.open.protocols.opcp.Tests.PKI
 
         }
 
-        private PnCCertificate Vehicle (AsymmetricCipherKeyPair KeyPair)
-            => V2GLeafProfile.Provisioning.Issue("ECD12345671234567", KeyPair.Public, pki.OEMSubCA2,   TimeSpan.FromDays(1));
+        private PnCCertificate Vehicle (AsymmetricCipherKeyPair KeyPair, String PCID = "WP0ZZZ12345678ABC9")
+            => V2GLeafProfile.Provisioning.Issue(PCID,                KeyPair.Public, pki.OEMSubCA2,   TimeSpan.FromDays(1));
 
         private PnCCertificate Contract(AsymmetricCipherKeyPair KeyPair)
             => V2GLeafProfile.Contract.    Issue("DEECD123456789",    KeyPair.Public, pki.V2GMOSubCA2, TimeSpan.FromDays(1));
@@ -102,9 +103,12 @@ namespace cloud.charging.open.protocols.opcp.Tests.PKI
             Byte[] Of(String Name)
                 => Convert.FromHexString(vector.Value<String>(Name)!);
 
+            var vehicle    = KeyPairOf(Curve, Of("vehiclePrivateKey"));
+
             var unwrapped  = ContractKeyCrypto.Unwrap(
                                  new WrappedContractKey(Of("encryptedPrivateKey"), Of("dhPublicKey")),
-                                 KeyPairOf(Curve, Of("vehiclePrivateKey")).Private,
+                                 vehicle.Private,
+                                 Vehicle(vehicle, vector.Value<String>("pcid") ?? "WP0ZZZ12345678ABC9"),
                                  Contract(KeyPairOf(Curve, Of("contractPrivateKey")))
                              );
 
@@ -129,14 +133,14 @@ namespace cloud.charging.open.protocols.opcp.Tests.PKI
             var contract  = KeyPairOf(Curve, raw);
             var vehicle   = NewKeyPair(Curve);
 
-            var wrapped   = ContractKeyCrypto.Wrap(contract.Private, Vehicle(vehicle));
-            var again     = ContractKeyCrypto.Wrap(contract.Private, Vehicle(vehicle));
+            var wrapped   = ContractKeyCrypto.Wrap(contract.Private, Contract(contract), Vehicle(vehicle));
+            var again     = ContractKeyCrypto.Wrap(contract.Private, Contract(contract), Vehicle(vehicle));
 
             Assert.Multiple(() => {
                 Assert.That(wrapped.EncryptedPrivateKey,  Has.Length.EqualTo(WrappedLength));
                 Assert.That(wrapped.DHPublicKey,          Has.Length.EqualTo(DHLength));
                 Assert.That(again.  DHPublicKey,          Is.Not.EqualTo(wrapped.DHPublicKey), "The ephemeral key is used once.");
-                Assert.That(ContractKeyCrypto.Unwrap(wrapped, vehicle.Private, Contract(contract)),  Is.EqualTo(raw));
+                Assert.That(ContractKeyCrypto.Unwrap(wrapped, vehicle.Private, Vehicle(vehicle), Contract(contract)),  Is.EqualTo(raw));
             });
 
         }
@@ -152,9 +156,10 @@ namespace cloud.charging.open.protocols.opcp.Tests.PKI
         {
 
             var contract  = NewKeyPair(Curve);
-            var wrapped   = ContractKeyCrypto.Wrap(contract.Private, Vehicle(NewKeyPair(Curve)));
+            var another   = NewKeyPair(Curve);
+            var wrapped   = ContractKeyCrypto.Wrap(contract.Private, Contract(contract), Vehicle(NewKeyPair(Curve)));
 
-            Assert.That(() => ContractKeyCrypto.Unwrap(wrapped, NewKeyPair(Curve).Private, Contract(contract)),
+            Assert.That(() => ContractKeyCrypto.Unwrap(wrapped, another.Private, Vehicle(another), Contract(contract)),
                         Throws.InstanceOf<CryptographicException>());
 
         }
@@ -171,7 +176,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.PKI
 
             var vehicle    = NewKeyPair(Curve);
             var contract   = NewKeyPair(Curve);
-            var wrapped    = ContractKeyCrypto.Wrap(contract.Private, Vehicle(vehicle));
+            var wrapped    = ContractKeyCrypto.Wrap(contract.Private, Contract(contract), Vehicle(vehicle));
 
             var tampered   = wrapped.EncryptedPrivateKey.ToArray();
             tampered[20]  ^= 1;
@@ -184,12 +189,62 @@ namespace cloud.charging.open.protocols.opcp.Tests.PKI
                                            wrapped with { DHPublicKey         = wrapped.DHPublicKey[..^1] }
                                        })
                 {
-                    Assert.That(() => ContractKeyCrypto.Unwrap(broken, vehicle.Private, Contract(contract)),
+                    Assert.That(() => ContractKeyCrypto.Unwrap(broken, vehicle.Private, Vehicle(vehicle), Contract(contract)),
                                 Throws.InstanceOf<CryptographicException>());
                 }
 
             });
 
+        }
+
+        #endregion
+
+        #region An_ISO_15118_20_key_is_tied_to_one_car_and_one_contract(Curve)
+
+        /// <summary>
+        /// Both are in the tag. The identifier was calculated elsewhere as well, since everything
+        /// above would agree with itself on a wrong one.
+        /// </summary>
+        [TestCase("secp521r1")]
+        [TestCase("ed448")]
+        public void An_ISO_15118_20_key_is_tied_to_one_car_and_one_contract(String Curve)
+        {
+
+            var vector    = VectorFor(Curve);
+            var contract  = KeyPairOf(Curve, Convert.FromHexString(vector.Value<String>("contractPrivateKey")!));
+            var vehicle   = NewKeyPair(Curve);
+
+            var wrapped   = ContractKeyCrypto.Wrap(contract.Private, Contract(contract), Vehicle(vehicle));
+
+            Assert.Multiple(() => {
+
+                foreach (var pcid in new[] { "WP0ZZZ12345678ABC9", "WP0-ZZZ-12345678ABC-9" })
+                    Assert.That(Encoding.ASCII.GetString(ContractKeyCrypto.AdditionalData(Vehicle(vehicle, pcid), Contract(contract))),
+                                Is.EqualTo(vector.Value<String>("pcid") + vector.Value<String>("contractSubjectKeyIdentifier")));
+
+                Assert.That(() => ContractKeyCrypto.Unwrap(wrapped, vehicle.Private, Vehicle(vehicle, "WP0ZZZ12345678ABD8"), Contract(contract)),
+                            Throws.InstanceOf<CryptographicException>(),
+                            "The same key under another PCID.");
+
+                Assert.That(() => ContractKeyCrypto.Unwrap(wrapped, vehicle.Private, Vehicle(vehicle), Contract(NewKeyPair(Curve))),
+                            Throws.InstanceOf<CryptographicException>(),
+                            "Next to another contract.");
+
+            });
+
+        }
+
+        #endregion
+
+        #region A_key_is_not_wrapped_for_a_certificate_it_does_not_belong_to()
+
+        [Test]
+        public void A_key_is_not_wrapped_for_a_certificate_it_does_not_belong_to()
+        {
+            Assert.That(() => ContractKeyCrypto.Wrap(NewKeyPair("secp256r1").Private,
+                                                     Contract(NewKeyPair("secp256r1")),
+                                                     Vehicle (NewKeyPair("secp256r1"))),
+                        Throws.InstanceOf<ArgumentException>());
         }
 
         #endregion
@@ -201,11 +256,13 @@ namespace cloud.charging.open.protocols.opcp.Tests.PKI
         {
             Assert.Multiple(() => {
 
-                Assert.That(() => ContractKeyCrypto.Wrap(NewKeyPair("secp256r1").Private, Vehicle(NewKeyPair("secp521r1"))),
+                var small = NewKeyPair("secp256r1");
+                Assert.That(() => ContractKeyCrypto.Wrap(small.Private, Contract(small), Vehicle(NewKeyPair("secp521r1"))),
                             Throws.InstanceOf<NotSupportedException>());
 
                 // As large as secp256r1, and still another curve.
-                Assert.That(() => ContractKeyCrypto.Wrap(NewKeyPair("secp256k1").Private, Vehicle(NewKeyPair("secp256k1"))),
+                var other = NewKeyPair("secp256k1");
+                Assert.That(() => ContractKeyCrypto.Wrap(other.Private, Contract(other), Vehicle(NewKeyPair("secp256k1"))),
                             Throws.InstanceOf<NotSupportedException>());
 
             });

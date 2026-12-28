@@ -511,14 +511,25 @@ namespace cloud.charging.open.protocols.opcp
 
             #endregion
 
-            var signedData = Codec.SignContractData(
+            Byte[] signedData;
+
+            try
+            {
+                signedData = Codec.SignContractData(
                                  SignRequest.ContractData,
                                  emaId.Value,
                                  SignRequest.PCID,
                                  signer.Certificate,
                                  signer.PrivateKey,
-                                 signer.SubCAs
+                                 signer.SubCAs,
+                                 SignRequest.XSDMsgDefNamespace
                              );
+            }
+            catch (NotSupportedException e)
+            {
+                // What the operator brought does not fit into a message to a vehicle.
+                return Refuse(Request, HTTPStatusCode.BadRequest, e.Message);
+            }
 
             #region File it, when that is what was asked for
 
@@ -645,19 +656,6 @@ namespace cloud.charging.open.protocols.opcp
 
             #region Wrap the contract's key for this car, and sign the lot
 
-            WrappedContractKey wrapped;
-
-            try
-            {
-                wrapped     = ContractKeyCrypto.Wrap(contract.PrivateKey,
-                                                     vehicle.VehicleCertificate);
-            }
-            catch (NotSupportedException e)
-            {
-                // The car speaks another generation of ISO 15118 than this authority issues for.
-                return Refuse(Request, HTTPStatusCode.BadRequest, e.Message);
-            }
-
             var subCAs      = contract.SubCAs.ToArray();
 
             if (subCAs.Length == 0)
@@ -665,23 +663,39 @@ namespace cloud.charging.open.protocols.opcp
                               HTTPStatusCode.InternalServerError,
                               "The issued contract certificate has no certification authority above it!");
 
-            var contractData = new ContractData(
-                                   contract.Certificate,
-                                   subCAs[^1],
-                                   wrapped.EncryptedPrivateKey,
-                                   wrapped.DHPublicKey,
-                                   subCAs.Length > 1 ? subCAs[0] : null,
-                                   GenerateRequest.EMAId
-                               );
+            Byte[] signedData;
 
-            var signedData   = Codec.SignContractData(
-                                   contractData,
-                                   GenerateRequest.EMAId,
-                                   GenerateRequest.PCID,
-                                   signer.Certificate,
-                                   signer.PrivateKey,
-                                   signer.SubCAs
-                               );
+            try
+            {
+
+                var wrapped = ContractKeyCrypto.Wrap(contract.PrivateKey,
+                                                     contract.Certificate,
+                                                     vehicle.VehicleCertificate);
+
+                signedData  = Codec.SignContractData(
+                                  new ContractData(
+                                      contract.Certificate,
+                                      subCAs[^1],
+                                      wrapped.EncryptedPrivateKey,
+                                      wrapped.DHPublicKey,
+                                      subCAs.Length > 1 ? subCAs[0] : null,
+                                      GenerateRequest.EMAId
+                                  ),
+                                  GenerateRequest.EMAId,
+                                  GenerateRequest.PCID,
+                                  signer.Certificate,
+                                  signer.PrivateKey,
+                                  signer.SubCAs,
+                                  GenerateRequest.XSDMsgDefNamespace
+                              );
+
+            }
+            catch (NotSupportedException e)
+            {
+                // The car speaks another generation of ISO 15118 than this authority issues for,
+                // or than the request says.
+                return Refuse(Request, HTTPStatusCode.BadRequest, e.Message);
+            }
 
             #endregion
 

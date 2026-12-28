@@ -104,7 +104,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
         {
 
             var contract  = pki.IssueContractCertificate(EMAId, OwnPKI);
-            var wrapped   = ContractKeyCrypto.Wrap(contract.PrivateKey, Vehicle.Certificate);
+            var wrapped   = ContractKeyCrypto.Wrap(contract.PrivateKey, contract.Certificate, Vehicle.Certificate);
             var subCAs    = contract.SubCAs.ToArray();
 
             return new ContractData(
@@ -276,6 +276,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                                    new WrappedContractKey(contractData.ContractSignatureEncryptedPrivateKey,
                                                           contractData.DHPublicKey),
                                    vehicle.PrivateKey,
+                                   vehicle.Certificate,
                                    contractData.ContractCertificate
                                );
 
@@ -290,6 +291,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                                       new WrappedContractKey(contractData.ContractSignatureEncryptedPrivateKey,
                                                              contractData.DHPublicKey),
                                       otherCar.PrivateKey,
+                                      otherCar.Certificate,
                                       contractData.ContractCertificate),
                             Throws.InstanceOf<CryptographicException>());
 
@@ -547,6 +549,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                                    new WrappedContractKey(contractData.ContractSignatureEncryptedPrivateKey,
                                                           contractData.DHPublicKey),
                                    vehicle.PrivateKey,
+                                   vehicle.Certificate,
                                    contractData.ContractCertificate
                                );
 

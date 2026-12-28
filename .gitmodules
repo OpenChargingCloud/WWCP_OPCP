@@ -10,3 +10,6 @@
 [submodule "libs/MetrologicalCBOR.NET"]
 	path = libs/MetrologicalCBOR.NET
 	url = git@github.com:Vanaheimr/MetrologicalCBOR.NET.git
+[submodule "libs/WWCP_ISO15118"]
+	path = libs/WWCP_ISO15118
+	url = git@github.com:OpenChargingCloud/WWCP_ISO15118.git

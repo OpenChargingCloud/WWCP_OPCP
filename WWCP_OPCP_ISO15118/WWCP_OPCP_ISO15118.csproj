@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>preview</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>cloud.charging.open.protocols.opcp.ISO15118</RootNamespace>
+    <AssemblyName>WWCP_OPCP_ISO15118</AssemblyName>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\WWCP_OPCP\WWCP_OPCP.csproj" />
+
+    <!-- Generated from the schemas of ISO 15118, which are not in any repository: everybody has to
+         fetch them for themselves (libs/WWCP_ISO15118/tools/download-schemas.sh) and accept the
+         license of ISO in doing so. That is why this is a project, and a solution, of its own.
+
+         Not WWCP_ISO15118_Session: it brings the networking of a charging station along, and
+         nothing here is one. -->
+    <ProjectReference Include="..\libs\WWCP_ISO15118\WWCP_ISO15118_2\WWCP_ISO15118_2.csproj" />
+    <ProjectReference Include="..\libs\WWCP_ISO15118\WWCP_ISO15118_20.CommonMessages\WWCP_ISO15118_20.CommonMessages.csproj" />
+    <ProjectReference Include="..\libs\WWCP_ISO15118\WWCP_ISO15118_XMLDSig\WWCP_ISO15118_XMLDSig.csproj" />
+  </ItemGroup>
+
+</Project>

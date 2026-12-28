@@ -470,9 +470,10 @@ namespace cloud.charging.open.protocols.opcp
                     var now       = DateTimeOffset.UtcNow;
                     var trusted   = await RootsKnownTo(decoded);
 
-                    // A contract that is over, or signed under a V2G root this vehicle has never
-                    // heard of, is one it would refuse.
+                    // A contract that is over, signed under a V2G root this vehicle has never heard
+                    // of, or written in another generation of ISO 15118 is one it would refuse.
                     var contracts = (await Store.GetByVehicle(decoded.PCID)).
+                                        Where(contract => decoded.CanRead(contract.XSDMsgDefNamespace)).
                                         Where(contract => !HasExpired(contract, now)).
                                         Where(contract => trusted is null ||
                                                           trusted.Contains(contract.CpsV2GRootCertificateFingerprint ?? "")).
@@ -501,7 +502,9 @@ namespace cloud.charging.open.protocols.opcp
                         // be given something it can pass on to the car.
                         return Respond(request,
                                        HTTPStatusCode.NotFound,
-                                       WrapInstallation(Codec.EncodeNegativeResponse("Contract or Vehicle not found.", decoded.SessionId),
+                                       WrapInstallation(Codec.EncodeNegativeResponse("Contract or Vehicle not found.",
+                                                                                     decoded.SessionId,
+                                                                                     decoded.XSDMsgDefNamespace),
                                                         null));
 
                     }

@@ -214,6 +214,7 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="SignerCertificate">The certificate the signature is made under.</param>
         /// <param name="SigningKey">The key to sign with.</param>
         /// <param name="SignerSubCAs">The intermediates between the signer and its V2G root.</param>
+        /// <param name="XSDMsgDefNamespace">Of no consequence here: this container is of no generation.</param>
         /// <remarks>
         /// Explicitly implemented, because a type cannot carry a static and an instance method of
         /// the same signature - and the static one above is what a test ecosystem calls directly,
@@ -224,7 +225,8 @@ namespace cloud.charging.open.protocols.opcp
                                                    PCID?                         PCID,
                                                    PnCCertificate                SignerCertificate,
                                                    AsymmetricKeyParameter        SigningKey,
-                                                   IEnumerable<PnCCertificate>?  SignerSubCAs)
+                                                   IEnumerable<PnCCertificate>?  SignerSubCAs,
+                                                   XSD_MsgDefNamespace?          XSDMsgDefNamespace)
 
             => TestContractDataCodec.SignContractData(ContractData,
                                                       EMAId,
@@ -422,8 +424,10 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         /// <param name="Reason">Why nothing could be installed.</param>
         /// <param name="SessionId">The ISO 15118 session the response belongs to.</param>
-        public Byte[] EncodeNegativeResponse(String   Reason,
-                                             Byte[]?  SessionId   = null)
+        /// <param name="XSDMsgDefNamespace">Of no consequence here: this container is of no generation.</param>
+        public Byte[] EncodeNegativeResponse(String                Reason,
+                                             Byte[]?               SessionId            = null,
+                                             XSD_MsgDefNamespace?  XSDMsgDefNamespace   = null)
 
             => Encoding.UTF8.GetBytes(
                    JSONObject.Create(

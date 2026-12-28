@@ -168,7 +168,10 @@ namespace cloud.charging.open.protocols.opcp
             generator.SetNotBefore   (now.AddMinutes(-5));     // tolerates a clock that is a little behind
             generator.SetNotAfter    (notAfter < issuerEnd ? notAfter : issuerEnd);
 
-            generator.AddExtension(X509Extensions.SubjectKeyIdentifier,    false, X509ExtensionUtilities.CreateSubjectKeyIdentifier  (PublicKey));
+            // ISO 15118-20 wants the short form ([V2G20-1852]) and builds on it: ContractKeyCrypto.AdditionalData.
+            generator.AddExtension(X509Extensions.SubjectKeyIdentifier,    false, PublicKey is ECPublicKeyParameters { Parameters.Curve.FieldSize: <= 256 }
+                                                                                      ? X509ExtensionUtilities.CreateSubjectKeyIdentifier         (PublicKey)
+                                                                                      : X509ExtensionUtilities.CreateTruncatedSubjectKeyIdentifier(SubjectPublicKeyInfoFactory.CreateSubjectPublicKeyInfo(PublicKey)));
             generator.AddExtension(X509Extensions.AuthorityKeyIdentifier,  false, X509ExtensionUtilities.CreateAuthorityKeyIdentifier(issuer));
             generator.AddExtension(X509Extensions.BasicConstraints,        true,  new BasicConstraints(false));
 

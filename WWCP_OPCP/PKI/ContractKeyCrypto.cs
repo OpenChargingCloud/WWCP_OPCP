@@ -17,6 +17,7 @@
 
 #region Usings
 
+using System.Text;
 using System.Security.Cryptography;
 
 using Org.BouncyCastle.Asn1.X9;
@@ -27,6 +28,7 @@ using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Math;
 using Org.BouncyCastle.Security;
 using Org.BouncyCastle.Utilities;
+using Org.BouncyCastle.X509.Extension;
 
 using org.GraphDefined.Vanaheimr.Hermod.PKI;
 
@@ -64,17 +66,19 @@ namespace cloud.charging.open.protocols.opcp
     /// <item><description>
     /// <b>secp256r1</b>, ISO 15118-2: ECDH, ConcatKDF with SHA-256 and the other info
     /// <c>01 55 56</c>, AES-128-CBC without padding. 48 bytes, the initialisation vector first.
-    /// These are the parameters both RISE-V2G and Josev use for [V2G2-818].
+    /// These are the parameters of [V2G2-818], and what both RISE-V2G and Josev do.
     /// </description></item>
     /// <item><description>
-    /// <b>secp521r1</b>, ISO 15118-20: ECDH, ConcatKDF with SHA-512, AES-256-GCM. 94 bytes. The
-    /// key derivation is the one of WWCP_ISO15118 and has not been checked against any other
-    /// implementation, because none is known to have one.
+    /// <b>secp521r1</b>, ISO 15118-20: ECDH, ConcatKDF with SHA-512 and the same other info
+    /// ([V2G20-2535]), AES-256-GCM. 94 bytes. The tag also covers whose key it is: the PCID of the
+    /// vehicle and the subject key identifier of the contract ([V2G20-2492]). This follows the
+    /// standard, but no other implementation is known that it could be tried with.
     /// </description></item>
     /// <item><description>
     /// <b>ed448</b>: an Ed448 key can only sign, so its X448 counterpart (RFC 7748 §4.2) does the
-    /// agreeing; the rest is as for secp521r1. <b>This one is this library's own.</b> An Ed448 key
-    /// has 57 bytes, which makes 85 here, while the ISO 15118-20 schema has 84 for its X448 field.
+    /// agreeing; the rest is as for secp521r1. <b>This one is this library's own.</b> ISO 15118-20
+    /// uses a second key instead, an X448 one in an extension of the provisioning certificate, and
+    /// has 84 bytes for the result. An Ed448 key has 57, which makes 85 whoever does the agreeing.
     /// </description></item>
     /// </list>
     /// </remarks>
@@ -99,10 +103,10 @@ namespace cloud.charging.open.protocols.opcp
         public const Int32 GCM_TagLength  = 16;
 
         /// <summary>
-        /// What ISO 15118-2 mixes into the key derivation: the algorithm identification, and one
-        /// letter each - U and V - for the two parties.
+        /// What ISO 15118 mixes into the key derivation, in both of its generations: the algorithm
+        /// identification, and one letter each - U and V - for the two parties.
         /// </summary>
-        private static readonly Byte[]      ISO15118_2_OtherInfo  = [ 0x01, 0x55, 0x56 ];
+        private static readonly Byte[]      OtherInfo             = [ 0x01, 0x55, 0x56 ];
 
         /// <summary>
         /// The prime of the field both Ed448 and X448 are defined over: 2^448 - 2^224 - 1.
@@ -119,15 +123,18 @@ namespace cloud.charging.open.protocols.opcp
         #endregion
 
 
-        #region Wrap  (ContractPrivateKey, VehicleCertificate)
+        #region Wrap  (ContractPrivateKey, ContractCertificate, VehicleCertificate)
 
         /// <summary>
         /// Wrap a contract's private key so that only the given vehicle can unwrap it.
         /// </summary>
         /// <param name="ContractPrivateKey">The contract's private key.</param>
-        /// <param name="VehicleCertificate">The vehicle's provisioning certificate.</param>
+        /// <param name="ContractCertificate">The contract certificate the key belongs to.</param>
+        /// <param name="VehicleCertificate">The vehicle's provisioning certificate. Its common name is the PCID.</param>
+        /// <exception cref="ArgumentException">When the private key is not the one of the contract certificate.</exception>
         /// <exception cref="NotSupportedException">When the two keys are not on the same curve, or on one ISO 15118 does not use.</exception>
         public static WrappedContractKey Wrap(AsymmetricKeyParameter  ContractPrivateKey,
+                                              PnCCertificate          ContractCertificate,
                                               PnCCertificate          VehicleCertificate)
         {
 
@@ -140,13 +147,19 @@ namespace cloud.charging.open.protocols.opcp
 
             var plaintext         = RawPrivateKey(ContractPrivateKey);
 
+            // Nobody would notice before the vehicle, and that only after it had been sold.
+            if (!BelongsTo(plaintext, ContractCertificate.BouncyCastleCertificate.GetPublicKey()))
+                throw new ArgumentException($"The given private key is not the one of '{ContractCertificate.CommonName}'!", nameof(ContractPrivateKey));
+
+            var additionalData    = AdditionalData(VehicleCertificate, ContractCertificate);
+
             if (vehicleCurve == SignatureAlgorithm.ed448)
             {
 
                 var ephemeral     = new X448PrivateKeyParameters(new SecureRandom());
 
                 return new WrappedContractKey(
-                           EncryptGCM(plaintext, Agree(ephemeral, ToX448((Ed448PublicKeyParameters) vehiclePublicKey))),
+                           EncryptGCM(plaintext, Agree(ephemeral, ToX448((Ed448PublicKeyParameters) vehiclePublicKey)), additionalData),
                            ephemeral.GeneratePublicKey().GetEncoded()
                        );
 
@@ -162,7 +175,7 @@ namespace cloud.charging.open.protocols.opcp
             return new WrappedContractKey(
                        vehicleCurve == SignatureAlgorithm.secp256r1
                            ? EncryptCBC(plaintext, secret)
-                           : EncryptGCM(plaintext, secret),
+                           : EncryptGCM(plaintext, secret, additionalData),
                        ((ECPublicKeyParameters) ephemeralKeyPair.Public).Q.GetEncoded(false)
                    );
 
@@ -170,23 +183,25 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region Unwrap(WrappedKey, VehiclePrivateKey, ContractCertificate)
+        #region Unwrap(WrappedKey, VehiclePrivateKey, VehicleCertificate, ContractCertificate)
 
         /// <summary>
         /// Unwrap a contract's private key, as the vehicle does.
         /// </summary>
         /// <param name="WrappedKey">The wrapped key and the ephemeral public key that goes with it.</param>
         /// <param name="VehiclePrivateKey">The vehicle's provisioning private key.</param>
+        /// <param name="VehicleCertificate">The vehicle's provisioning certificate. Its common name is the PCID.</param>
         /// <param name="ContractCertificate">The contract certificate the key arrived with.</param>
         /// <returns>The raw private key: a scalar as wide as its curve, or an Ed448 seed.</returns>
         /// <remarks>
-        /// The certificate is here to be compared with. AES-CBC authenticates nothing: the wrong
+        /// The contract certificate is here to be compared with. AES-CBC authenticates nothing: the wrong
         /// vehicle does not get an error from it but 32 bytes of nonsense, and only the public key
         /// in the certificate tells those from the contract's key.
         /// </remarks>
         /// <exception cref="CryptographicException">When what was unwrapped is not the key of the given contract.</exception>
         public static Byte[] Unwrap(WrappedContractKey      WrappedKey,
                                     AsymmetricKeyParameter  VehiclePrivateKey,
+                                    PnCCertificate          VehicleCertificate,
                                     PnCCertificate          ContractCertificate)
         {
 
@@ -222,12 +237,43 @@ namespace cloud.charging.open.protocols.opcp
 
             var plaintext = curve == SignatureAlgorithm.secp256r1
                                 ? DecryptCBC(WrappedKey.EncryptedPrivateKey, secret, RawLengthOf(curve))
-                                : DecryptGCM(WrappedKey.EncryptedPrivateKey, secret, RawLengthOf(curve));
+                                : DecryptGCM(WrappedKey.EncryptedPrivateKey, secret, RawLengthOf(curve),
+                                             AdditionalData(VehicleCertificate, ContractCertificate));
 
             if (!BelongsTo(plaintext, ContractCertificate.BouncyCastleCertificate.GetPublicKey()))
                 throw new CryptographicException($"What was unwrapped is not the private key of '{ContractCertificate.CommonName}'!");
 
             return plaintext;
+
+        }
+
+        #endregion
+
+
+        #region (internal, static) AdditionalData(VehicleCertificate, ContractCertificate)
+
+        /// <summary>
+        /// What ISO 15118-20 authenticates along with a contract key, so that it cannot be moved to
+        /// another vehicle or put next to another contract ([V2G20-2492]): the PCID in capital
+        /// letters and digits, and the contract's subject key identifier in upper-case hex.
+        /// </summary>
+        /// <remarks>
+        /// The identifier is read from the certificate, because that is what both sides have. A
+        /// certificate without one is given what [V2G20-1852] would have put there.
+        /// </remarks>
+        internal static Byte[] AdditionalData(PnCCertificate  VehicleCertificate,
+                                              PnCCertificate  ContractCertificate)
+        {
+
+            var identifier = ContractCertificate.SubjectKeyIdentifier
+                          ?? X509ExtensionUtilities.CreateTruncatedSubjectKeyIdentifier(
+                                 ContractCertificate.BouncyCastleCertificate.SubjectPublicKeyInfo
+                             ).GetKeyIdentifier();
+
+            return Encoding.ASCII.GetBytes(
+                       String.Concat((VehicleCertificate.CommonName ?? String.Empty).Where(Char.IsAsciiLetterOrDigit)).ToUpperInvariant() +
+                       Convert.ToHexString(identifier)
+                   );
 
         }
 
@@ -429,7 +475,7 @@ namespace cloud.charging.open.protocols.opcp
 
         private static Byte[] ISO15118_2_KeyOf(Byte[] Secret)
 
-            => SHA256.HashData([ 0, 0, 0, 1, .. Secret, .. ISO15118_2_OtherInfo ])[..16];
+            => SHA256.HashData([ 0, 0, 0, 1, .. Secret, .. OtherInfo ])[..16];
 
 
         private static Byte[] EncryptCBC(Byte[]  Plaintext,
@@ -466,11 +512,12 @@ namespace cloud.charging.open.protocols.opcp
 
         private static Byte[] ISO15118_20_KeyOf(Byte[] Secret)
 
-            => SHA512.HashData([ 0, 0, 0, 1, .. Secret ])[..32];
+            => SHA512.HashData([ 0, 0, 0, 1, .. Secret, .. OtherInfo ])[..32];
 
 
         private static Byte[] EncryptGCM(Byte[]  Plaintext,
-                                         Byte[]  Secret)
+                                         Byte[]  Secret,
+                                         Byte[]  AdditionalData)
         {
 
             var iv          = RandomNumberGenerator.GetBytes(GCM_IVLength);
@@ -478,7 +525,7 @@ namespace cloud.charging.open.protocols.opcp
             var tag         = new Byte[GCM_TagLength];
 
             using var gcm   = new AesGcm(ISO15118_20_KeyOf(Secret), GCM_TagLength);
-            gcm.Encrypt(iv, Plaintext, ciphertext, tag);
+            gcm.Encrypt(iv, Plaintext, ciphertext, tag, AdditionalData);
 
             return [.. iv, .. ciphertext, .. tag];
 
@@ -486,7 +533,8 @@ namespace cloud.charging.open.protocols.opcp
 
         private static Byte[] DecryptGCM(Byte[]  WrappedKey,
                                          Byte[]  Secret,
-                                         Int32   Length)
+                                         Int32   Length,
+                                         Byte[]  AdditionalData)
         {
 
             RequireLength(WrappedKey, GCM_IVLength + Length + GCM_TagLength);
@@ -498,7 +546,8 @@ namespace cloud.charging.open.protocols.opcp
             gcm.Decrypt(WrappedKey.AsSpan(0, GCM_IVLength),
                         WrappedKey.AsSpan(GCM_IVLength, Length),
                         WrappedKey.AsSpan(GCM_IVLength + Length, GCM_TagLength),
-                        plaintext);
+                        plaintext,
+                        AdditionalData);
 
             return plaintext;
 

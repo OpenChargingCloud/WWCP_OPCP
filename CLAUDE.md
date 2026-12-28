@@ -22,6 +22,15 @@ dotnet build WWCP_OPCP.slnx
 dotnet test WWCP_OPCP_Tests --filter "TestCategory!=LiveHubject"
 ```
 
+The real ISO 15118 codec has a solution of its own, `WWCP_OPCP.ISO15118.slnx`. It needs the schemas of
+ISO in `libs/WWCP_ISO15118/*/Schemas/`, which are ignored by git and must never be committed.
+`libs/WWCP_ISO15118/tools/download-schemas.sh` fetches them; running it accepts ISO's license, so that
+is for a human to decide. `WWCP_OPCP` itself must keep building without them.
+
+```bash
+dotnet test WWCP_OPCP_ISO15118_Tests
+```
+
 Hermod and Styx are submodules and build from source; their own warnings are not ours to fix. Our
 two projects compile clean, and `WWCP_OPCP_Tests` builds with `TreatWarningsAsErrors`.
 
@@ -55,7 +64,8 @@ two projects compile clean, and `WWCP_OPCP_Tests` builds with `TreatWarningsAsEr
   have only a common name, and pasted into a distinguished name as text, so that a comma in it starts
   another attribute. Ours say what they are for (`DC=CPS`, `serverAuth`, …), which other parts check.
 - **Cryptography that has to interoperate gets vectors from other software.** A round trip through
-  our own code proves nothing: the contract key wrapping passed one and was wrong.
+  our own code proves nothing: the contract key wrapping passed one and was wrong. For ISO 15118 the
+  examples in `ccp.v1.json` and `cps.v1.json` are such vectors: Hubject's service made them.
 
 ## Hermod HTTP, as it actually behaves
 

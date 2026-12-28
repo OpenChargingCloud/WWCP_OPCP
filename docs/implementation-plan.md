@@ -33,10 +33,9 @@ sources remain the files under `libs/OPCP/OPCP-1.0.0/`.
 
 ### Non-goals (for now)
 
-* **No ISO 15118 EXI codec.** All ISO 15118 payloads in OPCP (`certificateInstallationReq/Res`, `signedData`)
-  are opaque base64 blobs on the wire. We keep them opaque and provide **pluggable seams** (see §5.6) so the
-  real EXI/XMLDSig machinery from `WWCP_ISO15118` can be plugged in later — if needed, add it as another
-  submodule: `git submodule add https://github.com/OpenChargingCloud/WWCP_ISO15118.git libs/WWCP_ISO15118`.
+* **No ISO 15118 EXI codec in `WWCP_OPCP` itself.** All ISO 15118 payloads in OPCP
+  (`certificateInstallationReq/Res`, `signedData`) are opaque base64 blobs on the wire. The library keeps
+  them opaque behind a seam (§5.6); the real codec is the separate project `WWCP_OPCP_ISO15118` (Phase 11).
 * No persistence backends (in-memory stores behind interfaces first).
 * No live Hubject conformance testing in CI (optional `[Explicit]`/category-gated smoke tests only).
 
@@ -48,17 +47,21 @@ sources remain the files under `libs/OPCP/OPCP-1.0.0/`.
 WWCP_OPCP/
 ├── WWCP_OPCP.slnx                     # new-style solution: WWCP_OPCP, WWCP_OPCP_Tests,
 │                                      #   libs/Hermod/Hermod/Hermod.csproj, libs/Styx/Styx/Styx.csproj
+├── WWCP_OPCP.ISO15118.slnx            # the same and the ISO 15118 codec; needs the schemas of ISO
 ├── LICENSE                            # AGPL-3.0 (house standard for WWCP protocol repos)
 ├── Contributor License Agreement.txt
 ├── README.md                          # what OPCP is, layout table, build/test, "Your participation" boilerplate
 ├── SECURITY.md
 ├── CLAUDE.md                          # orientation, build & test commands, ground rules
 ├── .gitignore
-├── libs/                              # existing submodules: OPCP (spec), Hermod, Styx, MetrologicalCBOR.NET (for Styx)
+├── libs/                              # existing submodules: OPCP (spec), Hermod, Styx, MetrologicalCBOR.NET (for Styx),
+│                                      #   WWCP_ISO15118 (for the codec)
 ├── docs/
 │   └── implementation-plan.md         # this file
 ├── WWCP_OPCP/                         # main library
-└── WWCP_OPCP_Tests/                   # NUnit test project
+├── WWCP_OPCP_Tests/                   # NUnit test project
+├── WWCP_OPCP_ISO15118/                # ISO15118ContractDataCodec: EXI and XMLDSig
+└── WWCP_OPCP_ISO15118_Tests/          # its tests, against Hubject's examples and WWCP_ISO15118's vehicle
 ```
 
 ### Project settings
@@ -281,6 +284,9 @@ honor and the **clients** must expose:
 | `sessionID`: the error text says "maximum 8 characters", ISO 15118 has a session identification of up to 8 *bytes* | up to 16 hexadecimal digits, in pairs; anything else is refused with the text of the specification |
 | Deleting a contract whose certificate cannot be revoked: "stays in the pool", while deleting its vehicle removes its contracts | a contract deleted by itself stays; with its vehicle it goes, and `OnContractRevocationFailed` says what is left to do |
 | `broadcast` forbids forwarding a request to other ecosystems | nothing here forwards any, so the header is accepted and changes nothing |
+| The form of `signedData` is only shown (`cps.v1.json`, `SignedContractDataResponse`), and only for ISO 15118-2 | that form for -2: a `V2G_Message` in XML, without a session; for -20 the same idea, a `CertificateInstallationRes` in XML |
+| Hubject signs `SignedInfo` in the schema of XMLDSig alone, as ISO 15118 says; cbexigen and what is built upon it use the schema of the message | verify both, sign the former |
+| The answer "no contract" of ISO 15118-2 still needs certificates and keys (`ccp.v1.json`, 404) | one zero byte each, exactly as in the example |
 
 ### 5.5 PKI / crypto layer (BouncyCastle where .NET can't)
 Reused from **Hermod `PKI/PKIFactory`** (already BC 2.7.0-based): EC/Ed448 key generation, root/intermediate
@@ -309,12 +315,11 @@ New in `WWCP_OPCP/PKI/` (all BouncyCastle — .NET has no public API for these):
 * **Chain validation policy** — shell model validity, CN↔identifier match, root membership in RCP store.
 
 ### 5.6 ISO 15118 seams (keeping the EXI dependency out)
-* `ICertificateInstallationReqDecoder` / `IContractDataSigner` abstractions in the CCP/CPS pipeline.
-* Default **test implementations** use a deterministic, documented container format (JSON/XML in base64
-  with a real ECDSA signature by the CPS signer certificate) — cryptographically verifiable in tests,
-  explicitly **not** ISO 15118 wire format.
-* A future `Iso15118ContractDataSigner`/`…ReqDecoder` backed by `WWCP_ISO15118` (EXI + XMLDSig) plugs in
-  without touching the services — that's when the GitHub submodule gets added, not before.
+* `IContractDataCodec` is the one seam in the CCP and CPS pipeline.
+* Its default, `TestContractDataCodec`, uses a documented JSON container with a real ECDSA signature by
+  the CPS signer certificate — cryptographically verifiable in tests, explicitly **not** ISO 15118 wire
+  format.
+* `ISO15118ContractDataCodec` in `WWCP_OPCP_ISO15118` is the real one, over `WWCP_ISO15118` (Phase 11).
 
 ---
 
@@ -699,8 +704,7 @@ The Certificate Provisioning Service, the other half of this phase:
   key derivation of its own, padding that made 64 bytes out of 48, and one key in 256 a byte short.
   The -2 parameters are those of RISE-V2G and Josev. The vectors in `contract-key-wrapping.json` were
   calculated with other software, because wrapping and unwrapping with the same code agree whatever
-  they do. *Not confirmed by anybody else:* the -20 key derivation, and all of Ed448, whose wrapped
-  key is one byte longer than the field ISO 15118-20 has for it.
+  they do. The -20 half was still a guess here, and Phase 11 replaced it.
 * **CBC authenticates nothing**, so `Unwrap` takes the contract certificate and compares. The wrong
   car gets an exception and not 32 bytes of nonsense.
 * **A car gets only what it can verify.** It names the V2G roots it trusts, as issuer and serial
@@ -717,11 +721,32 @@ The Certificate Provisioning Service, the other half of this phase:
   and contracts that have been revoked. A status nobody can establish is not a verdict. Between two
   runs the pool neither accepts nor hands out an expired contract.
 
+**Phase 11 — done: the messages vehicles really speak.**
+
+* **`WWCP_OPCP_ISO15118` implements the seam** for ISO 15118-2 and -20. A project and a solution of its
+  own, since the codec below it is generated from schemas nobody may redistribute.
+* **Hubject's examples are its vectors.** The request, the signed contract data and the refusal in
+  `ccp.v1.json` and `cps.v1.json` were made by Hubject's service. All of their signatures verify, the
+  signed data survives the way from XML to EXI, and our refusal is theirs byte by byte. They also
+  brought two errors in `WWCP_ISO15118` to light, both corrected there: serial numbers longer than 64
+  bits, and the EXI fragment of the `eMAID`.
+* **The -20 key wrapping follows the standard**: a key derivation with SHA-512 and the same other info as
+  in -2, and the PCID and the contract certificate's subject key identifier as additional data. That is
+  why `Wrap` and `Unwrap` take both certificates, and why certificates on secp521r1 have the short form
+  of that identifier.
+* **The generation is part of the request.** A vehicle gets only contracts it can read, and a refusal in
+  the generation it asked in. The CPS answers 400 when a contract does not fit into the generation it
+  was ordered for.
+* *Not confirmed by anybody else:* everything of -20 on the wire, for which no examples are published.
+  Ed448 is refused: -20 has 56 bytes for a key of 57.
+* *Still open:* the codec does not validate the vehicle's certificate chain in a request. [V2G2-894] asks
+  for it, but the pool that has the roots is behind another interface.
+
 ## 9. Decisions taken (overridable)
 
 1. **Namespace `cloud.charging.open.protocols.opcp`** (lowercase protocol segment, PascalCase sub-namespaces) without version suffix (single major version; split later if v2 breaks).
 2. **Server emulators live in the main library**, not the test project — they are reference implementations of an open PnC ecosystem, not test doubles.
 3. **Deprecated CPS endpoints are implemented** (client + server) — Hubject still operates them.
-4. **No ISO 15118 submodule now**; opaque payloads + seams (§5.6). Add `WWCP_ISO15118` from GitHub only when real EXI is needed.
+4. **ISO 15118 stays out of `WWCP_OPCP`**; opaque payloads + a seam (§5.6). `WWCP_ISO15118` is a submodule only `WWCP_OPCP_ISO15118` builds against, so that a fresh clone builds without the schemas of ISO.
 5. **No new NuGet dependencies** beyond BouncyCastle 2.7.0 (JWTs hand-rolled, HMAC/AES/ECDH via BCL where possible, BC where .NET lacks: Ed448, PKCS#10 creation, PKCS#7/CMS, OCSP, X.509 building).
 6. **`GET /v1/root/ctl`** implemented as typed stub (spec marks it "to be aligned by stakeholders").

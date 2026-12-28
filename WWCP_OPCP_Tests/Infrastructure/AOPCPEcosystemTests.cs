@@ -92,6 +92,22 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
 
         #endregion
 
+        #region What another ecosystem may do differently
+
+        /// <summary>The ISO 15118 codec, or none for the test container.</summary>
+        protected virtual IContractDataCodec?  Codec
+            => null;
+
+        /// <summary>The certificate hierarchies to run on.</summary>
+        protected virtual PnCTestPKI           NewPKI()
+            => new ();
+
+        /// <summary>The generation of ISO 15118 the contracts of this ecosystem are for.</summary>
+        protected virtual XSD_MsgDefNamespace  MsgDefNamespace
+            => XSD_MsgDefNamespace.ISO15118_2;
+
+        #endregion
+
         #region Setup / teardown
 
         /// <summary>
@@ -123,7 +139,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
 
             // One infrastructure for the whole fixture: building it means generating fourteen
             // key pairs, which is cheap once and wasteful per test.
-            pki             = new PnCTestPKI();
+            pki             = NewPKI();
 
             // A responder per issuing authority, as a real PKI has: each answers only for the
             // certificates it signed, and an asker verifies the answer against that authority.
@@ -149,6 +165,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
             ccpAPI          = new CCP_HTTPAPI(
                                   httpServer,
                                   rcpAPI.Store,
+                                  Codec:                      Codec,
                                   AccessTokenValidator:       tokenIssuer,
                                   RevokeContractCertificate:  CCP_HTTPAPI.RevokedAt(moResponder),
                                   RevocationCheck:            CheckRevocation
@@ -171,6 +188,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
                                   Vehicles:                   pcpAPI.Store,
                                   ContractCertificateIssuer:  CPS_HTTPAPI.IssuedBy(pki.V2GMOSubCA2),
                                   RootCertificates:           rcpAPI.Store,
+                                  Codec:                      Codec,
                                   AccessTokenValidator:       tokenIssuer
                               );
 
@@ -316,6 +334,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
             var contract  = pki.IssueContractCertificate(EMAId, OwnPKI, LifeTime);
 
             var wrapped   = ContractKeyCrypto.Wrap(contract.PrivateKey,
+                                                   contract.Certificate,
                                                    Vehicle.Certificate);
 
             var subCAs    = contract.SubCAs.ToArray();
@@ -334,15 +353,16 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
             var signed    = new SignedContractData(
                                 EMAId,
                                 pcid,
-                                TestContractDataCodec.SignContractData(
+                                ccpAPI.Codec.SignContractData(
                                     data,
                                     EMAId,
                                     pcid,
                                     cpsSigner.Certificate,
                                     cpsSigner.PrivateKey,
-                                    cpsSigner.SubCAs
+                                    cpsSigner.SubCAs,
+                                    MsgDefNamespace
                                 ),
-                                XSD_MsgDefNamespace.ISO15118_2,
+                                MsgDefNamespace,
                                 ContractCertificate:               contract.Certificate,
                                 CpsV2GRootCertificateFingerprint:  pki.V2GRoot.Certificate.SHA256Fingerprint
                             );
