@@ -33,6 +33,13 @@ is for a human to decide. `WWCP_OPCP` itself must keep building without them.
 dotnet test WWCP_OPCP_ISO15118_Tests
 ```
 
+The session tests of `WWCP_ISO15118` are in that solution as well and run in the CI here, since that
+repository has none of its own. Run them after moving its pointer:
+
+```bash
+dotnet test libs/WWCP_ISO15118/WWCP_ISO15118_Session_Tests
+```
+
 Everything in `libs/` is a submodule and builds from source; the warnings there are not ours to fix. Our
 four projects compile clean and build with `TreatWarningsAsErrors`. A change in a
 submodule is committed and pushed there first, and only then does the pointer here move: the CI fetches
