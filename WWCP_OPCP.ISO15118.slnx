@@ -7,6 +7,7 @@
     <Project Path="libs/WWCP_ISO15118/WWCP_ISO15118_20.CommonMessages/WWCP_ISO15118_20.CommonMessages.csproj" />
     <Project Path="libs/WWCP_ISO15118/WWCP_ISO15118_XMLDSig/WWCP_ISO15118_XMLDSig.csproj" />
     <Project Path="libs/WWCP_ISO15118/WWCP_ISO15118_Session/WWCP_ISO15118_Session.csproj" />
+    <Project Path="libs/WWCP_ISO15118/WWCP_ISO15118_Session_Tests/WWCP_ISO15118_Session_Tests.csproj" />
   </Folder>
   <Project Path="WWCP_OPCP/WWCP_OPCP.csproj" />
   <Project Path="WWCP_OPCP_ISO15118/WWCP_OPCP_ISO15118.csproj" />

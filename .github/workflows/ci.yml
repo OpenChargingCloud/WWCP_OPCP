@@ -226,11 +226,21 @@ jobs:
           dotnet-version: '11.0.x'
 
       - name: Build
+        id: build
         run: dotnet build WWCP_OPCP.ISO15118.slnx --configuration Release
 
       - name: Test the codec
         timeout-minutes: 10
         run: dotnet test WWCP_OPCP_ISO15118_Tests/WWCP_OPCP_ISO15118_Tests.csproj --configuration Release --no-build --logger "console;verbosity=normal" --logger "trx;LogFileName=iso15118-${{ matrix.leg }}.trx" --results-directory artifacts
+
+      # The submodule has no workflow of its own, so its cars and stations, and
+      # the contract keys and signatures the codec takes from them, are tested
+      # here. A failure above does not keep these from running: which of the two
+      # suites is red says on which side of the seam the fault is.
+      - name: Test the sessions of WWCP_ISO15118
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: dotnet test libs/WWCP_ISO15118/WWCP_ISO15118_Session_Tests/WWCP_ISO15118_Session_Tests.csproj --configuration Release --no-build --logger "console;verbosity=normal" --logger "trx;LogFileName=iso15118-session-${{ matrix.leg }}.trx" --results-directory artifacts
 
       - name: Upload test results
         if: ${{ !cancelled() }}
