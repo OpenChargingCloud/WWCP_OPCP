@@ -1411,7 +1411,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
         /// <summary>
         /// This service issues contracts on secp256r1, and their keys do not fit into what a car
-        /// on another curve expects.
+        /// on another curve expects. Nor does that car have a key for ISO 15118-2.
         /// </summary>
         [Test]
         public async Task A_car_on_another_curve_is_refused_and_not_a_server_error()
@@ -1424,16 +1424,24 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                                        pki.OEMSubCA1.Certificate,
                                        pki.OEMSubCA2.Certificate));
 
-            var response = await MobilityOperatorWithoutPKI().GenerateSignedContractData(
-                                     emaId,
-                                     pcid2,
-                                     DateTimeOffset.UtcNow,
-                                     DateTimeOffset.UtcNow.AddYears(1)
-                                 );
+            Task<OPCPResponse> Generate(XSD_MsgDefNamespace Generation)
+
+                => MobilityOperatorWithoutPKI().GenerateSignedContractData(
+                       emaId,
+                       pcid2,
+                       DateTimeOffset.UtcNow,
+                       DateTimeOffset.UtcNow.AddYears(1),
+                       Generation
+                   );
+
+            var iso2     = await Generate(XSD_MsgDefNamespace.ISO15118_2);
+            var iso20    = await Generate(XSD_MsgDefNamespace.ISO15118_20);
 
             Assert.Multiple(async () => {
-                Assert.That(response.HTTPStatusCode,         Is.EqualTo(HTTPStatusCode.BadRequest));
-                Assert.That(response.Error?.FirstMessage,    Does.Contain("secp521r1"));
+                Assert.That(iso2. HTTPStatusCode,            Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(iso2. Error?.FirstMessage,       Does.Contain($"only for '{XSD_MsgDefNamespace.ISO15118_20}'"));
+                Assert.That(iso20.HTTPStatusCode,            Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(iso20.Error?.FirstMessage,       Does.Contain("secp521r1"));
                 Assert.That(await ccpAPI.Store.Get(emaId),   Is.Empty);
             });
 

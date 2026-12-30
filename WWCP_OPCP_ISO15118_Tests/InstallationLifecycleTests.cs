@@ -167,47 +167,65 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
         #region A_car_of_both_generations_gets_a_contract_in_each_of_them()
 
         /// <summary>
-        /// One EMAID, one PCID, and two contracts: whichever generation the charging station speaks, the
-        /// car can install one.
+        /// One EMAID, one PCID, two certificates and two contracts, all of them from the same service:
+        /// whichever generation the charging station speaks, the car can install one.
         /// </summary>
         [Test]
         public async Task A_car_of_both_generations_gets_a_contract_in_each_of_them()
         {
 
-            var generated    = await MobilityOperator().GenerateSignedContractData(
-                                         emaId,
-                                         pcid,
-                                         DateTimeOffset.UtcNow,
-                                         DateTimeOffset.UtcNow.AddYears(1),
-                                         MsgDefNamespace
-                                     );
-
-            Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
-
-            #region The other half of the same car
-
-            var otherPKI     = new PnCTestPKI(isISO15118_20 ? SignatureAlgorithm.secp256r1 : SignatureAlgorithm.secp521r1, "Other");
+            var otherPKI     = await AdmitOtherGeneration();
             var otherKey     = otherPKI.IssueProvisioningCertificate(pcid);
             var other        = new TestVehicle(otherKey);
             var otherRoot    = otherPKI.V2GRoot.Certificate;
-            var otherISO     = isISO15118_20 ? XSD_MsgDefNamespace.ISO15118_2 : XSD_MsgDefNamespace.ISO15118_20;
+            var server       = await HTTPServer.StartNew();
 
-            await rcpAPI.Store.Add(new RootCertificate(RootCertificateType.OEM, otherPKI.OEMRoot.Certificate));
-            await rcpAPI.Store.Add(new RootCertificate(RootCertificateType.V2G, otherRoot));
+            var published    = await NewPCPClient([ OPCPRole.OEM ], [ WMI.Parse("ECD") ]).AddOEMProvCert(
+                                         new ProvisioningCertificate(otherKey.Certificate,
+                                                                     otherPKI.OEMSubCA1.Certificate,
+                                                                     otherPKI.OEMSubCA2.Certificate));
 
-            var filed        = await new CCP_HTTPClient(baseURL, TokenFor([ OPCPRole.CPS ])).
-                                         AddSignedContractData(NewContract(emaId, otherKey, For: otherISO, PKI: otherPKI));
+            Assert.That(published.IsSuccess,  Is.True, published.Error?.ToString());
 
-            Assert.That(filed.IsSuccess,  Is.True, filed.Error?.ToString());
+            try
+            {
 
-            #endregion
+                var service  = new CPS_HTTPAPI(server,
+                                               new InMemoryCpsSignerStore(cpsSigner,
+                                                                          otherPKI.IssueCPSSigningCertificate()),
+                                               Codec:                      Codec,
+                                               ContractCertificatePool:    ccpAPI.Store,
+                                               Vehicles:                   pcpAPI.Store,
+                                               ContractCertificateIssuer:  isISO15118_20
+                                                                               ? CPS_HTTPAPI.IssuedBy(otherPKI.V2GMOSubCA2, pki.     V2GMOSubCA2)
+                                                                               : CPS_HTTPAPI.IssuedBy(pki.     V2GMOSubCA2, otherPKI.V2GMOSubCA2),
+                                               AccessTokenValidator:       tokenIssuer);
+
+                foreach (var generation in new[] { XSD_MsgDefNamespace.ISO15118_2, XSD_MsgDefNamespace.ISO15118_20 })
+                {
+
+                    var generated = await new CPS_HTTPClient(
+                                              URL.Parse($"http://127.0.0.1:{server.TCPPort}"),
+                                              TokenFor([ OPCPRole.MO_V2GPKI ], null, [ emaId.ProviderId ])
+                                          ).GenerateSignedContractData(
+                                              emaId,
+                                              pcid,
+                                              DateTimeOffset.UtcNow,
+                                              DateTimeOffset.UtcNow.AddYears(1),
+                                              generation
+                                          );
+
+                    Assert.That(generated.IsSuccess,  Is.True, $"{generation}: {generated.Error}");
+
+                }
+
+            }
+            finally
+            {
+                await server.Stop();
+            }
 
             var first        = await ChargePointOperator().GetSignedContractData(Request(pki.V2GRoot.Certificate));
-
-            // The provisioning certificate pool has room for one certificate of a vehicle.
-            await pcpAPI.Store.Add(new ProvisioningCertificate(otherKey.Certificate,
-                                                               otherPKI.OEMSubCA1.Certificate,
-                                                               otherPKI.OEMSubCA2.Certificate));
 
             var second       = await ChargePointOperator().GetSignedContractData(
                                          isISO15118_20

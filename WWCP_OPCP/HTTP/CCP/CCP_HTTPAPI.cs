@@ -398,17 +398,28 @@ namespace cloud.charging.open.protocols.opcp
         /// Both cases mean the same thing: the car can no longer prove it is the car these
         /// contracts were written for. Leaving them in the pool would leave them to fail at a
         /// charging station instead, which is a worse place to find out.
+        ///
+        /// A car may have a certificate for each generation of ISO 15118, and a contract is written
+        /// against one of them. The contracts of the other generation go on being good, until the car
+        /// has no certificate left.
         /// </remarks>
         public void AttachTo(PCP_HTTPAPI ProvisioningCertificatePool)
         {
 
             Vehicles ??= ProvisioningCertificatePool.Store;
 
-            ProvisioningCertificatePool.OnProvisioningCertificateDeleted += (pcid, certificate)
-                => DropContractsOf(pcid);
+            ProvisioningCertificatePool.OnProvisioningCertificateDeleted += async (pcid, certificate) => {
+
+                if (await ProvisioningCertificatePool.Store.Contains(pcid))
+                    await DropContractsOf(pcid, certificate.Generation);
+
+                else
+                    await DropContractsOf(pcid);
+
+            };
 
             ProvisioningCertificatePool.OnVehicleKeyChanged              += (pcid, certificate)
-                => DropContractsOf(pcid);
+                => DropContractsOf(pcid, certificate.Generation);
 
         }
 
@@ -431,15 +442,49 @@ namespace cloud.charging.open.protocols.opcp
             foreach (var contract in await Store.RemoveByVehicle(PCID))
             {
 
-                var failure = await Revoke(contract, CancellationToken.None);
-
-                if (failure is not null && OnContractRevocationFailed is not null)
-                    await OnContractRevocationFailed.Invoke(contract, failure);
+                await RevokeRemoved(contract);
 
                 if (OnContractRemoved is not null)
                     await OnContractRemoved.Invoke(contract);
 
             }
+
+        }
+
+        /// <summary>
+        /// Take the contracts one vehicle has for one generation of ISO 15118 out of the pool, and say
+        /// so. The vehicle is still there, so it matters when its default was among them.
+        /// </summary>
+        /// <param name="PCID">A vehicle.</param>
+        /// <param name="Generation">The generation of ISO 15118 its old key was for.</param>
+        private async Task DropContractsOf(PCID PCID, XSD_MsgDefNamespace Generation)
+        {
+
+            foreach (var contract in (await Store.GetByVehicle(PCID)).Where(contract => contract.IsFor(Generation)))
+            {
+
+                var removed = await Store.Remove(contract);
+
+                if (removed is null)
+                    continue;
+
+                await RevokeRemoved(removed.Contract);
+                await Announce     (removed);
+
+            }
+
+        }
+
+        /// <summary>
+        /// Revoke the certificate of a contract that is gone already, and report when that fails.
+        /// </summary>
+        private async Task RevokeRemoved(SignedContractData Contract)
+        {
+
+            var failure = await Revoke(Contract, CancellationToken.None);
+
+            if (failure is not null && OnContractRevocationFailed is not null)
+                await OnContractRevocationFailed.Invoke(Contract, failure);
 
         }
 
@@ -991,12 +1036,14 @@ namespace cloud.charging.open.protocols.opcp
                                                                                CancellationToken               CancellationToken)
         {
 
+            // One for each generation of ISO 15118 the vehicle speaks. The authorities of the other
+            // one do no harm: the path to the root is found among all of them.
             var published  = Vehicles is not null
                                  ? await Vehicles.Get(InstallationRequest.PCID)
-                                 : null;
+                                 : [];
 
             var subCAs     = InstallationRequest.ProvisioningSubCAs.
-                                 Concat(published?.SubCAs ?? []).
+                                 Concat(published.SelectMany(certificate => certificate.SubCAs)).
                                  ToArray();
 
             var result     = PnCChainValidator.ValidateProvisioningCertificate(
@@ -1023,7 +1070,7 @@ namespace cloud.charging.open.protocols.opcp
                                              )
                                          );
 
-                var wasPublished = published?.VehicleCertificate.SHA256Fingerprint == InstallationRequest.ProvisioningCertificate.SHA256Fingerprint;
+                var wasPublished = published.Any(certificate => certificate.VehicleCertificate == InstallationRequest.ProvisioningCertificate);
 
                 for (var i = 0; i < statuses.Length; i++)
                 {

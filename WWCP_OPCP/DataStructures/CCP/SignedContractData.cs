@@ -216,6 +216,18 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
+        #region IsFor(Generation)
+
+        /// <summary>
+        /// Whether this contract is signed for the given generation of ISO 15118.
+        /// </summary>
+        /// <param name="Generation">A generation of ISO 15118, by either of its names.</param>
+        public Boolean IsFor(XSD_MsgDefNamespace Generation)
+
+            => Signatures.Any(signature => signature.XSDMsgDefNamespace.IsSameGenerationAs(Generation));
+
+        #endregion
+
         #region SharesGenerationWith(Other)
 
         /// <summary>
@@ -225,7 +237,7 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="Other">Another contract.</param>
         public Boolean SharesGenerationWith(SignedContractData Other)
 
-            => Signatures.Any(ours => Other.Signatures.Any(theirs => ours.XSDMsgDefNamespace.IsSameGenerationAs(theirs.XSDMsgDefNamespace)));
+            => Signatures.Any(signature => Other.IsFor(signature.XSDMsgDefNamespace));
 
         #endregion
 

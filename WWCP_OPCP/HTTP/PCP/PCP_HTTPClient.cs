@@ -122,9 +122,9 @@ namespace cloud.charging.open.protocols.opcp
         /// Publish the certificate a vehicle was born with.
         ///
         /// Which vehicle is not stated anywhere in the request: the pool reads the PCID from the
-        /// certificate's common name. Publishing again for the same vehicle replaces what was
-        /// there - and if the vehicle's key changed with it, the contracts issued against the old
-        /// key are deleted, because none of them can be used any more.
+        /// certificate's common name. Publishing again for the same vehicle and the same generation of
+        /// ISO 15118 replaces what was there - and if the vehicle's key changed with it, the contracts
+        /// issued against the old key are deleted, because none of them can be used any more.
         /// </summary>
         /// <param name="Certificate">The chain to publish.</param>
         /// <param name="EventTrackingId">An optional event tracking identification.</param>
@@ -145,7 +145,7 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region GetOEMProvCert   (PCID, Broadcast = null, ...)
+        #region GetOEMProvCert   (PCID, Broadcast = null, XSDMsgDefNamespace = null, ...)
 
         /// <summary>
         /// Fetch the certificate a vehicle was born with.
@@ -155,12 +155,18 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         /// <param name="PCID">The vehicle.</param>
         /// <param name="Broadcast">When true, the request is not forwarded to other ecosystems.</param>
+        /// <param name="XSDMsgDefNamespace">
+        /// The generation of ISO 15118 the certificate is to be for. The specification does not have
+        /// this parameter, so a pool other than ours may ignore it: <see cref="ProvisioningCertificate.Generation"/>
+        /// says what came back.
+        /// </param>
         /// <param name="EventTrackingId">An optional event tracking identification.</param>
         /// <param name="CancellationToken">An optional token to cancel this request.</param>
-        public Task<OPCPResponse<ProvisioningCertificate>> GetOEMProvCert(PCID                PCID,
-                                                                          Boolean?            Broadcast           = null,
-                                                                          EventTracking_Id?   EventTrackingId     = null,
-                                                                          CancellationToken   CancellationToken   = default)
+        public Task<OPCPResponse<ProvisioningCertificate>> GetOEMProvCert(PCID                  PCID,
+                                                                          Boolean?              Broadcast            = null,
+                                                                          XSD_MsgDefNamespace?  XSDMsgDefNamespace   = null,
+                                                                          EventTracking_Id?     EventTrackingId      = null,
+                                                                          CancellationToken     CancellationToken    = default)
 
             => Query<ProvisioningCertificate>(
                    HTTPMethod.GET,
@@ -169,6 +175,7 @@ namespace cloud.charging.open.protocols.opcp
                    RequestBuilder: Broadcast.HasValue
                                        ? builder => builder.SetHeaderField(BroadcastHeader, Broadcast.Value ? "true" : "false")
                                        : null,
+                   QueryString:        GenerationQuery(XSDMsgDefNamespace),
                    EventTrackingId:    EventTrackingId,
                    CancellationToken:  CancellationToken
                );
@@ -188,7 +195,7 @@ namespace cloud.charging.open.protocols.opcp
         /// pool delete every contract belonging to this vehicle, and contracts issued by an
         /// operator-owned certification authority are revoked as well - a vehicle whose
         /// provisioning certificate is gone can no longer prove it is the car those contracts
-        /// were written for.
+        /// were written for. The certificates for both generations of ISO 15118 go.
         /// </remarks>
         public Task<OPCPResponse> DeleteOEMProvCert(PCID                PCID,
                                                     EventTracking_Id?   EventTrackingId     = null,
@@ -203,28 +210,45 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region LookupVehicle    (PCID, ...)
+        #region LookupVehicle    (PCID, XSDMsgDefNamespace = null, ...)
 
         /// <summary>
         /// Ask whether the pool knows this vehicle at all, without fetching anything.
         /// </summary>
         /// <param name="PCID">The vehicle.</param>
+        /// <param name="XSDMsgDefNamespace">
+        /// The generation of ISO 15118 it is to have a certificate for. The specification does not have
+        /// this parameter, so a pool other than ours may ignore it.
+        /// </param>
         /// <param name="EventTrackingId">An optional event tracking identification.</param>
         /// <param name="CancellationToken">An optional token to cancel this request.</param>
         /// <remarks>
         /// A GET that answers with a status and no body. The specification notes this will become
         /// a HEAD on the certificate itself in a future version, which is what it should have been.
         /// </remarks>
-        public Task<OPCPResponse> LookupVehicle(PCID                PCID,
-                                                EventTracking_Id?   EventTrackingId     = null,
-                                                CancellationToken   CancellationToken   = default)
+        public Task<OPCPResponse> LookupVehicle(PCID                  PCID,
+                                                XSD_MsgDefNamespace?  XSDMsgDefNamespace   = null,
+                                                EventTracking_Id?     EventTrackingId      = null,
+                                                CancellationToken     CancellationToken    = default)
 
             => Command(
                    HTTPMethod.GET,
                    PathOf($"{URLPrefix}/provCerts/lookupVehicle/{PCID}"),
+                   QueryString:        GenerationQuery(XSDMsgDefNamespace),
                    EventTrackingId:    EventTrackingId,
                    CancellationToken:  CancellationToken
                );
+
+        #endregion
+
+
+        #region (private, static) GenerationQuery(XSDMsgDefNamespace)
+
+        private static QueryString? GenerationQuery(XSD_MsgDefNamespace? XSDMsgDefNamespace)
+
+            => XSDMsgDefNamespace.HasValue
+                   ? QueryString.Empty.Add("xsdMsgDefNamespace", XSDMsgDefNamespace.Value.ToString())
+                   : null;
 
         #endregion
 

@@ -415,6 +415,38 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
 
         }
 
+        private PnCTestPKI? otherGenerationPKI;
+
+        /// <summary>
+        /// The certificate hierarchies of the other generation of ISO 15118, on the curve of that one.
+        /// Their manufacturer root and their V2G root are admitted, until the pools are emptied.
+        /// </summary>
+        protected async Task<PnCTestPKI> AdmitOtherGeneration()
+        {
+
+            if (otherGenerationPKI is null)
+            {
+
+                otherGenerationPKI = new PnCTestPKI(
+                                         pki.Algorithm == SignatureAlgorithm.secp521r1
+                                             ? SignatureAlgorithm.secp256r1
+                                             : SignatureAlgorithm.secp521r1,
+                                         "Other"
+                                     );
+
+                MountResponder("other-oem-sub2", otherGenerationPKI.OEMSubCA2);
+                MountResponder("other-oem-sub1", otherGenerationPKI.OEMSubCA1);
+                MountResponder("other-oem-root", otherGenerationPKI.OEMRoot);
+
+            }
+
+            await rcpAPI.Store.Add(new RootCertificate(RootCertificateType.OEM, otherGenerationPKI.OEMRoot.Certificate));
+            await rcpAPI.Store.Add(new RootCertificate(RootCertificateType.V2G, otherGenerationPKI.V2GRoot.Certificate));
+
+            return otherGenerationPKI;
+
+        }
+
         /// <summary>
         /// Shut the ecosystem down.
         /// </summary>

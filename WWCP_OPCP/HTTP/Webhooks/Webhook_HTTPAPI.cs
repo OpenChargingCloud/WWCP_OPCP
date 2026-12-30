@@ -134,14 +134,18 @@ namespace cloud.charging.open.protocols.opcp
 
             ProvisioningCertificatePool.OnProvisioningCertificateDeleted += (pcid, certificate) => {
                 Delivery.PublishInBackground(
-                    WebhookEvent.ForVehicle(WebhookEventType.ProvisioningCertificateDeleted, pcid)
+                    WebhookEvent.ForVehicle(WebhookEventType.ProvisioningCertificateDeleted,
+                                            pcid,
+                                            XSDMsgDefNamespace: certificate.Generation)
                 );
                 return Task.CompletedTask;
             };
 
             ProvisioningCertificatePool.OnVehicleKeyChanged += (pcid, certificate) => {
                 Delivery.PublishInBackground(
-                    WebhookEvent.ForVehicle(WebhookEventType.ProvisioningCertificateUpdated, pcid)
+                    WebhookEvent.ForVehicle(WebhookEventType.ProvisioningCertificateUpdated,
+                                            pcid,
+                                            XSDMsgDefNamespace: certificate.Generation)
                 );
                 return Task.CompletedTask;
             };

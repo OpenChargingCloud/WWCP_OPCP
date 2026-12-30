@@ -20,7 +20,7 @@ Six components, specified as OpenAPI documents in the `libs/OPCP` submodule:
 | Component | What it holds | Who writes | Who reads |
 |---|---|---|---|
 | **RCP** — Root Certificate Pool | V2G, OEM, MO and PE root CA certificates | ecosystem admin | everybody |
-| **PCP** — Provisioning Certificate Pool | one OEM provisioning certificate per vehicle, keyed by PCID | OEM | MO, CPS |
+| **PCP** — Provisioning Certificate Pool | the OEM provisioning certificate of each vehicle, keyed by PCID: one for each generation of ISO 15118 it speaks | OEM | MO, CPS |
 | **CPS** — Certificate Provisioning Service | signs contract data into an ISO 15118 `CertificateInstallationRes` | — | MO |
 | **CCP** — Contract Certificate Pool | signed contract data per PCID and EMAID | CPS | CPO, OEM |
 | **EST** — RFC 7030 enrollment | issues the V2G PKI's leaf certificates from a CSR | — | CPO, MO, OEM, CPS |

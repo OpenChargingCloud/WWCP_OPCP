@@ -78,6 +78,45 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
         #endregion
 
+        #region One_certificate_that_is_over_leaves_the_other_generation_alone()
+
+        /// <summary>
+        /// A car that speaks both generations of ISO 15118 goes on speaking the other one.
+        /// </summary>
+        [Test]
+        public async Task One_certificate_that_is_over_leaves_the_other_generation_alone()
+        {
+
+            var otherPKI  = await AdmitOtherGeneration();
+            var expiring  = pki.     IssueProvisioningCertificate(pcid, TimeSpan.FromDays(30));
+            var staying   = otherPKI.IssueProvisioningCertificate(pcid, TimeSpan.FromDays(60));
+
+            await pcpAPI.Store.Add(Publish(expiring));
+            await pcpAPI.Store.Add(new ProvisioningCertificate(staying.Certificate,
+                                                               otherPKI.OEMSubCA1.Certificate,
+                                                               otherPKI.OEMSubCA2.Certificate));
+
+            await ccpAPI.Store.Add(NewContract(emaId, expiring));
+            await ccpAPI.Store.Add(NewContract(emaId, staying, For: XSD_MsgDefNamespace.ISO15118_20, PKI: otherPKI));
+
+            Assert.That(await pcpAPI.CleanUp(DateTimeOffset.UtcNow.AddDays(31)),  Is.EqualTo(1));
+
+            Assert.Multiple(async () => {
+                Assert.That((await pcpAPI.Store.Get(pcid)). Single().VehicleCertificate,   Is.EqualTo(staying.Certificate));
+                Assert.That((await ccpAPI.Store.Get(emaId)).Single().XSDMsgDefNamespace,   Is.EqualTo(XSD_MsgDefNamespace.ISO15118_20));
+            });
+
+            Assert.That(await pcpAPI.CleanUp(DateTimeOffset.UtcNow.AddDays(61)),  Is.EqualTo(1));
+
+            Assert.Multiple(async () => {
+                Assert.That(await pcpAPI.Store.GetAll(),      Is.Empty);
+                Assert.That(await ccpAPI.Store.Get(emaId),    Is.Empty);
+            });
+
+        }
+
+        #endregion
+
         #region A_root_that_is_over_goes_and_what_is_below_it_stays()
 
         [Test]
@@ -115,9 +154,10 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             await store.Add(newer);
 
             Assert.Multiple(async () => {
-                Assert.That(await store.Remove(pcid, old),    Is.Null);
-                Assert.That(await store.Get   (pcid),         Is.Not.Null);
-                Assert.That(await store.Remove(pcid, newer),  Is.Not.Null);
+                Assert.That(await store.Remove(old),          Is.Null);
+                Assert.That(await store.Get   (pcid),         Has.Exactly(1).Items);
+                Assert.That(await store.Remove(newer),        Is.Not.Null);
+                Assert.That(await store.Get   (pcid),         Is.Empty);
             });
 
         }

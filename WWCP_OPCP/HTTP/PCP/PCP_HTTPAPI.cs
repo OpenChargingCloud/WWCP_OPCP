@@ -45,6 +45,12 @@ namespace cloud.charging.open.protocols.opcp
     /// A manufacturer may publish and depublish only its own vehicles, which is decided by the
     /// World Manufacturer Identifier the PCID begins with.
     /// </summary>
+    /// <remarks>
+    /// A vehicle that speaks both generations of ISO 15118 has a certificate for each, with the same
+    /// PCID. The specification has no way to say which one is meant, so looking up a vehicle takes the
+    /// query parameter <c>xsdMsgDefNamespace</c> here, as looking up a contract does in the contract
+    /// certificate pool. Without it the answer is the certificate for ISO 15118-2, if there is one.
+    /// </remarks>
     public class PCP_HTTPAPI : AOPCPHTTPAPI,
                                ICleanablePool
     {
@@ -87,15 +93,18 @@ namespace cloud.charging.open.protocols.opcp
         #region Events
 
         /// <summary>
-        /// A vehicle's provisioning certificate was depublished.
+        /// A vehicle's provisioning certificate was depublished. A vehicle with a certificate for each
+        /// generation of ISO 15118 raises this once for each.
         ///
-        /// The contract certificate pool listens for this: every contract belonging to the vehicle
-        /// has to go with it, and contracts issued by an operator-owned authority are revoked.
+        /// The contract certificate pool listens for this: every contract written against the
+        /// certificate has to go with it, and with the last certificate every contract of the vehicle.
+        /// Contracts issued by an operator-owned authority are revoked.
         /// </summary>
         public event Func<PCID, ProvisioningCertificate, Task>?  OnProvisioningCertificateDeleted;
 
         /// <summary>
-        /// A vehicle was republished with a different key pair - the workshop case.
+        /// A vehicle was republished with a different key pair for the same generation of ISO 15118 -
+        /// the workshop case.
         ///
         /// Every contract issued against the old key is worthless, so the contract certificate pool
         /// deletes them rather than leave them to fail at a charging station.
@@ -143,12 +152,12 @@ namespace cloud.charging.open.protocols.opcp
         #region CleanUp(Timestamp = null, CancellationToken = default)
 
         /// <summary>
-        /// Remove the vehicles whose certificates have expired or been revoked. Their contracts go
-        /// with them, just as when a manufacturer depublishes one.
+        /// Remove the provisioning certificates that have expired or been revoked. The contracts
+        /// written against them go as well, just as when a manufacturer depublishes a vehicle.
         /// </summary>
         /// <param name="Timestamp">The moment to judge by, or now.</param>
         /// <param name="CancellationToken">An optional token to cancel the cleaning.</param>
-        /// <returns>How many vehicles were removed.</returns>
+        /// <returns>How many certificates were removed.</returns>
         /// <remarks>
         /// Only the vehicle's own certificate is looked at. An authority that expires or is
         /// revoked concerns every car of a manufacturer at once, and the specification wants
@@ -161,15 +170,11 @@ namespace cloud.charging.open.protocols.opcp
             var timestamp  = Timestamp ?? DateTimeOffset.UtcNow;
             var count      = 0U;
 
-            foreach (var pcid in await Store.GetAll())
+            foreach (var pcid        in await Store.GetAll())
+            foreach (var certificate in await Store.Get(pcid))
             {
 
                 CancellationToken.ThrowIfCancellationRequested();
-
-                var certificate = await Store.Get(pcid);
-
-                if (certificate is null)
-                    continue;
 
                 if (certificate.VehicleCertificate.NotAfter >= timestamp &&
                     !await IsRevoked(certificate, CancellationToken))
@@ -178,7 +183,7 @@ namespace cloud.charging.open.protocols.opcp
                 }
 
                 // Only what was looked at: the vehicle may have been republished since.
-                var removed = await Store.Remove(pcid, certificate);
+                var removed = await Store.Remove(certificate);
 
                 if (removed is null)
                     continue;
@@ -238,6 +243,14 @@ namespace cloud.charging.open.protocols.opcp
                     if (!ProvisioningCertificate.TryParse(json, out var certificate, out var errorResponse))
                         return Refuse(request, HTTPStatusCode.BadRequest, errorResponse);
 
+                    // ISO 15118-2 is what the schema makes everybody say, and what is meant when
+                    // nothing is said. Whoever says ISO 15118-20 means it, and has sent the wrong
+                    // certificate: filed by its key, it would replace the one for ISO 15118-2.
+                    if (certificate.XSDMsgDefNamespace?.IsISO15118_20 == true && !certificate.Generation.IsISO15118_20)
+                        return Refuse(request,
+                                      HTTPStatusCode.BadRequest,
+                                      $"A provisioning certificate with a key on {certificate.VehicleCertificate.SignatureAlgorithm} is not one for '{certificate.XSDMsgDefNamespace}'!");
+
                     var validation = await Validate(certificate, tokenInfo, request.CancellationToken);
 
                     if (validation.Response is not null)
@@ -279,12 +292,12 @@ namespace cloud.charging.open.protocols.opcp
                                                     "PCID", out var pcid, out response))
                         return response;
 
-                    var certificate = await Store.Get(pcid);
+                    var generation = GenerationOf(request);
+
+                    var certificate = await Find(pcid, generation);
 
                     if (certificate is null)
-                        return Refuse(request,
-                                      HTTPStatusCode.NotFound,
-                                      "The OEM provisioning certificate with given PCID is not found.");
+                        return NotFound(request, generation);
 
                     // Re-checked on the way out, not only on the way in: a certificate that has
                     // been revoked since it was published must not be handed to an operator that
@@ -324,15 +337,16 @@ namespace cloud.charging.open.protocols.opcp
                     if (!TryAuthorizeFor(request, tokenInfo, pcid, out response))
                         return response;
 
+                    // The vehicle goes, and so do its certificates for both generations. A
+                    // manufacturer that wants to replace one of them publishes the new one.
                     var removed = await Store.Remove(pcid);
 
-                    if (removed is null)
-                        return Refuse(request,
-                                      HTTPStatusCode.NotFound,
-                                      "The OEM provisioning certificate with given PCID is not found.");
+                    if (removed.Count == 0)
+                        return NotFound(request);
 
                     if (OnProvisioningCertificateDeleted is not null)
-                        await OnProvisioningCertificateDeleted.Invoke(pcid, removed);
+                        foreach (var certificate in removed)
+                            await OnProvisioningCertificateDeleted.Invoke(pcid, certificate);
 
                     return Respond(request, HTTPStatusCode.OK);
 
@@ -361,15 +375,13 @@ namespace cloud.charging.open.protocols.opcp
                                                     "PCID", out var pcid, out response))
                         return response;
 
+                    var generation = GenerationOf(request);
+
                     // A status and nothing else: this operation answers whether the pool knows
                     // the vehicle, not anything about it.
-                    return await Store.Contains(pcid)
-
-                               ? Respond(request, HTTPStatusCode.OK)
-
-                               : Refuse(request,
-                                        HTTPStatusCode.NotFound,
-                                        "The OEM provisioning certificate with given PCID is not found.");
+                    return await Find(pcid, generation) is not null
+                               ? Respond (request, HTTPStatusCode.OK)
+                               : NotFound(request, generation);
 
                 }
             );
@@ -380,6 +392,46 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
+
+        #region (private, static) GenerationOf(Request)
+
+        /// <summary>
+        /// Which generation of ISO 15118 a request is about, if it says so. One nobody has heard of is
+        /// one no vehicle has a certificate for.
+        /// </summary>
+        private static XSD_MsgDefNamespace? GenerationOf(HTTPRequest Request)
+
+            => XSD_MsgDefNamespace.TryParse(Request.QueryString.GetString("xsdMsgDefNamespace") ?? "");
+
+        #endregion
+
+        #region (private) Find      (PCID, Generation)
+
+        /// <summary>
+        /// The certificate of a vehicle for the given generation of ISO 15118. When none is given,
+        /// that for ISO 15118-2 comes first: whoever does not ask may not know that there are others.
+        /// </summary>
+        private async Task<ProvisioningCertificate?> Find(PCID                  PCID,
+                                                          XSD_MsgDefNamespace?  Generation)
+
+            => (await Store.Get(PCID)).
+                   FirstOrDefault(certificate => !Generation.HasValue ||
+                                                  certificate.Generation.IsSameGenerationAs(Generation.Value));
+
+        #endregion
+
+        #region (private) NotFound  (Request, Generation = null)
+
+        private HTTPResponse NotFound(HTTPRequest           Request,
+                                      XSD_MsgDefNamespace?  Generation   = null)
+
+            => Refuse(Request,
+                      HTTPStatusCode.NotFound,
+                      Generation.HasValue
+                          ? $"The OEM provisioning certificate with given PCID is not found for '{Generation}'."
+                          : "The OEM provisioning certificate with given PCID is not found.");
+
+        #endregion
 
         #region (private) Validate  (Certificate, TokenInfo, CancellationToken)
 

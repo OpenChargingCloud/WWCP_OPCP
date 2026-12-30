@@ -34,10 +34,12 @@ namespace cloud.charging.open.protocols.opcp
     /// <param name="EMAId">The contract. It becomes the certificate's common name.</param>
     /// <param name="ContractBegins">When the contract starts.</param>
     /// <param name="ContractEnds">When it ends.</param>
+    /// <param name="XSDMsgDefNamespace">The generation of ISO 15118 it is for, which decides on its curve.</param>
     /// <returns>The certificate and its key, or null when none could be issued.</returns>
-    public delegate IssuedCertificate? ContractCertificateIssuerDelegate(EMA_Id          EMAId,
-                                                                         DateTimeOffset  ContractBegins,
-                                                                         DateTimeOffset  ContractEnds);
+    public delegate IssuedCertificate? ContractCertificateIssuerDelegate(EMA_Id               EMAId,
+                                                                         DateTimeOffset       ContractBegins,
+                                                                         DateTimeOffset       ContractEnds,
+                                                                         XSD_MsgDefNamespace  XSDMsgDefNamespace);
 
 
     /// <summary>
@@ -219,7 +221,7 @@ namespace cloud.charging.open.protocols.opcp
         public static ContractCertificateIssuerDelegate IssuedBy(IssuedCertificate    MobilityOperatorCA,
                                                                  SignatureAlgorithm?  Algorithm   = null)
 
-            => (emaId, contractBegins, contractEnds) => {
+            => (emaId, contractBegins, contractEnds, xsdMsgDefNamespace) => {
 
                    var algorithm  = Algorithm ?? MobilityOperatorCA.Certificate.SignatureAlgorithm ?? SignatureAlgorithm.secp256r1;
 
@@ -244,6 +246,31 @@ namespace cloud.charging.open.protocols.opcp
                           );
 
                };
+
+        #endregion
+
+        #region (static) IssuedBy(ISO15118_2_CA, ISO15118_20_CA)
+
+        /// <summary>
+        /// Issue contract certificates for both generations of ISO 15118, each under an authority of
+        /// its own and on the curve of that one.
+        /// </summary>
+        /// <param name="ISO15118_2_CA">The issuing authority for ISO 15118-2, together with its key.</param>
+        /// <param name="ISO15118_20_CA">The issuing authority for ISO 15118-20, together with its key.</param>
+        public static ContractCertificateIssuerDelegate IssuedBy(IssuedCertificate  ISO15118_2_CA,
+                                                                 IssuedCertificate  ISO15118_20_CA)
+        {
+
+            var iso15118_2   = IssuedBy(ISO15118_2_CA);
+            var iso15118_20  = IssuedBy(ISO15118_20_CA);
+
+            return (emaId, contractBegins, contractEnds, xsdMsgDefNamespace)
+
+                       => xsdMsgDefNamespace.IsISO15118_20
+                              ? iso15118_20(emaId, contractBegins, contractEnds, xsdMsgDefNamespace)
+                              : iso15118_2 (emaId, contractBegins, contractEnds, xsdMsgDefNamespace);
+
+        }
 
         #endregion
 
@@ -646,12 +673,20 @@ namespace cloud.charging.open.protocols.opcp
                               HTTPStatusCode.InternalServerError,
                               "This contract provisioning service has no access to a provisioning certificate pool!");
 
-            var vehicle = await Vehicles.Get(GenerateRequest.PCID);
+            var published = await Vehicles.Get(GenerateRequest.PCID);
+
+            if (published.Count == 0)
+                return Refuse(Request,
+                              HTTPStatusCode.BadRequest,
+                              "The OEM provisioning certificate with the given PCID is not available.");
+
+            // A car that speaks both generations of ISO 15118 has a key for each.
+            var vehicle   = published.FirstOrDefault(certificate => certificate.Generation.IsSameGenerationAs(GenerateRequest.XSDMsgDefNamespace));
 
             if (vehicle is null)
                 return Refuse(Request,
                               HTTPStatusCode.BadRequest,
-                              "The OEM provisioning certificate with the given PCID is not available.");
+                              $"The OEM provisioning certificate with the given PCID is not available for '{GenerateRequest.XSDMsgDefNamespace}', only for '{published[0].Generation}'.");
 
             #endregion
 
@@ -671,7 +706,8 @@ namespace cloud.charging.open.protocols.opcp
 
             var contract = ContractCertificateIssuer(GenerateRequest.EMAId,
                                                      GenerateRequest.ContractBegins,
-                                                     GenerateRequest.ContractEnds);
+                                                     GenerateRequest.ContractEnds,
+                                                     GenerateRequest.XSDMsgDefNamespace);
 
             if (contract is null)
                 return Refuse(Request,

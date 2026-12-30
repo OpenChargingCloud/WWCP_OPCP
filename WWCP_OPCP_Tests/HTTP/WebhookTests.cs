@@ -572,6 +572,49 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
         #endregion
 
+        #region News_about_a_vehicle_say_which_generation_they_are_about()
+
+        /// <summary>
+        /// A car that speaks both generations of ISO 15118 has two certificates, and an operator
+        /// has to know which of its contracts are affected.
+        /// </summary>
+        [Test]
+        public async Task News_about_a_vehicle_say_which_generation_they_are_about()
+        {
+
+            await SeedRootCertificates();
+
+            var otherPKI     = await AdmitOtherGeneration();
+            var manufacturer = NewPCPClient([ OPCPRole.OEM ], [ WMI.Parse("ECD") ]);
+
+            Task<OPCPResponse<ProvisioningCertificate>> Publish(PnCTestPKI PKI)
+                => manufacturer.AddOEMProvCert(
+                       new ProvisioningCertificate(PKI.IssueProvisioningCertificate(pcid).Certificate,
+                                                   PKI.OEMSubCA1.Certificate,
+                                                   PKI.OEMSubCA2.Certificate));
+
+            await Subscribe(Partner("mo-backend", [ OPCPRole.MO ]), One, receiverOne,
+                            WebhookEventType.ProvisioningCertificateUpdated,
+                            WebhookEventType.ProvisioningCertificateDeleted);
+
+            await Publish(pki);
+            await Publish(otherPKI);
+            await Publish(otherPKI);
+            await manufacturer.DeleteOEMProvCert(pcid);
+
+            await webhookAPI.Delivery.WhenIdle(TimeSpan.FromSeconds(10));
+
+            Assert.That(arrivedAtOne.Select(webhookEvent => (webhookEvent.EventType, webhookEvent.XSDMsgDefNamespace)),
+                        Is.EquivalentTo(new (WebhookEventType, XSD_MsgDefNamespace?)[] {
+                            (WebhookEventType.ProvisioningCertificateUpdated,  XSD_MsgDefNamespace.ISO15118_20),
+                            (WebhookEventType.ProvisioningCertificateDeleted,  XSD_MsgDefNamespace.ISO15118_2),
+                            (WebhookEventType.ProvisioningCertificateDeleted,  XSD_MsgDefNamespace.ISO15118_20)
+                        }));
+
+        }
+
+        #endregion
+
         #region A_contract_appearing_and_then_reaching_a_car_is_news_twice()
 
         /// <summary>

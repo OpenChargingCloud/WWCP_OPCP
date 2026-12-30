@@ -37,7 +37,9 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
         #region Data
 
         private static readonly WMI   ecd   = WMI. Parse("ECD");
-        private static readonly PCID  pcid  = PCID.Parse("ECD12345671234567");
+        private static readonly PCID    pcid    = PCID.  Parse("ECD12345671234567");
+        private static readonly EMA_Id  emaId   = EMA_Id.Parse("DEECD123456789");
+        private static readonly EMA_Id  emaId2  = EMA_Id.Parse("DEECD987654321");
 
         private readonly List<PnCCertificate> revoked = [];
 
@@ -68,6 +70,16 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                    );
 
         }
+
+        /// <summary>The chain of a vehicle that was issued already.</summary>
+        private static ProvisioningCertificate ChainOf(IssuedCertificate     Vehicle,
+                                                       PnCTestPKI            PKI,
+                                                       XSD_MsgDefNamespace?  Named   = null)
+
+            => new (Vehicle.Certificate,
+                    PKI.OEMSubCA1.Certificate,
+                    PKI.OEMSubCA2.Certificate,
+                    Named);
 
         private PCP_HTTPClient Manufacturer()
             => NewPCPClient([ OPCPRole.OEM ], [ ecd ]);
@@ -547,6 +559,224 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                 Assert.That(current["subCA1Certificate"],   Is.Not.Null);
 
             });
+
+        }
+
+        #endregion
+
+        #region Certificates_for_both_generations_are_kept_side_by_side(Iso20First)
+
+        /// <summary>
+        /// The generations of ISO 15118 need keys on different curves, so a car that speaks both was
+        /// born with two certificates. Neither is a new key for the other.
+        /// </summary>
+        [Test]
+        public async Task Certificates_for_both_generations_are_kept_side_by_side([Values] Boolean Iso20First)
+        {
+
+            var otherPKI   = await AdmitOtherGeneration();
+            var iso2       = ChainOf(pki.     IssueProvisioningCertificate(pcid), pki);
+            var iso20      = ChainOf(otherPKI.IssueProvisioningCertificate(pcid), otherPKI);
+            var changed    = new List<PCID>();
+
+            Task OnKeyChanged(PCID pcid, ProvisioningCertificate _) { changed.Add(pcid); return Task.CompletedTask; }
+
+            pcpAPI.OnVehicleKeyChanged += OnKeyChanged;
+
+            try
+            {
+                foreach (var chain in Iso20First ? new[] { iso20, iso2 } : [ iso2, iso20 ])
+                {
+                    var added = await Manufacturer().AddOEMProvCert(chain);
+                    Assert.That(added.IsSuccess,  Is.True, added.Error?.ToString());
+                }
+            }
+            finally
+            {
+                pcpAPI.OnVehicleKeyChanged -= OnKeyChanged;
+            }
+
+            var unnamed    = await Operator().GetOEMProvCert(pcid);
+            var named2     = await Operator().GetOEMProvCert(pcid, XSDMsgDefNamespace: XSD_MsgDefNamespace.ISO15118_2);
+            var named20    = await Operator().GetOEMProvCert(pcid, XSDMsgDefNamespace: XSD_MsgDefNamespace.ISO15118_20);
+            var alias20    = await Operator().GetOEMProvCert(pcid, XSDMsgDefNamespace: XSD_MsgDefNamespace.ISO15118_20_2020);
+
+            Assert.Multiple(async () => {
+                Assert.That(changed,                                Is.Empty);
+                Assert.That(unnamed.Data?.VehicleCertificate,       Is.EqualTo(iso2. VehicleCertificate), "Whoever does not ask gets what the specification knows.");
+                Assert.That(named2. Data?.VehicleCertificate,       Is.EqualTo(iso2. VehicleCertificate));
+                Assert.That(named2. Data?.XSDMsgDefNamespace,       Is.EqualTo(XSD_MsgDefNamespace.ISO15118_2));
+                Assert.That(named20.Data?.VehicleCertificate,       Is.EqualTo(iso20.VehicleCertificate), named20.Error?.ToString());
+                Assert.That(named20.Data?.XSDMsgDefNamespace,       Is.EqualTo(XSD_MsgDefNamespace.ISO15118_20));
+                Assert.That(alias20.Data?.VehicleCertificate,       Is.EqualTo(iso20.VehicleCertificate), "It has two names.");
+                Assert.That(await pcpAPI.Store.GetAll(),            Is.EqualTo(new[] { pcid }),           "One vehicle, not two.");
+            });
+
+        }
+
+        #endregion
+
+        #region A_vehicle_can_be_looked_up_for_one_generation()
+
+        [Test]
+        public async Task A_vehicle_can_be_looked_up_for_one_generation()
+        {
+
+            var otherPKI   = await AdmitOtherGeneration();
+            var added      = await Manufacturer().AddOEMProvCert(ChainOf(otherPKI.IssueProvisioningCertificate(pcid), otherPKI));
+
+            Assert.That(added.IsSuccess,  Is.True, added.Error?.ToString());
+
+            var any        = await Operator().LookupVehicle (pcid);
+            var known      = await Operator().LookupVehicle (pcid, XSD_MsgDefNamespace.ISO15118_20);
+            var unknown    = await Operator().LookupVehicle (pcid, XSD_MsgDefNamespace.ISO15118_2);
+            var only       = await Operator().GetOEMProvCert(pcid);
+            var missing    = await Operator().GetOEMProvCert(pcid, XSDMsgDefNamespace: XSD_MsgDefNamespace.ISO15118_2);
+            var unheardOf  = await Operator().GetOEMProvCert(pcid, XSDMsgDefNamespace: XSD_MsgDefNamespace.Parse("urn:iso:15118:99:2099:MsgDef"));
+
+            Assert.Multiple(() => {
+                Assert.That(any.     HTTPStatusCode,         Is.EqualTo(HTTPStatusCode.OK));
+                Assert.That(known.   HTTPStatusCode,         Is.EqualTo(HTTPStatusCode.OK));
+                Assert.That(unknown. HTTPStatusCode,         Is.EqualTo(HTTPStatusCode.NotFound));
+                Assert.That(only.    Data?.Generation,       Is.EqualTo(XSD_MsgDefNamespace.ISO15118_20), "There is no other.");
+                Assert.That(missing. HTTPStatusCode,         Is.EqualTo(HTTPStatusCode.NotFound));
+                Assert.That(unheardOf.HTTPStatusCode,        Is.EqualTo(HTTPStatusCode.NotFound));
+            });
+
+        }
+
+        #endregion
+
+        #region The_key_says_which_generation_a_certificate_is_for()
+
+        /// <summary>
+        /// The schema only lets a manufacturer say ISO 15118-2, so that is no lie. ISO 15118-20 is
+        /// nothing anybody says by accident.
+        /// </summary>
+        [Test]
+        public async Task The_key_says_which_generation_a_certificate_is_for()
+        {
+
+            var otherPKI   = await AdmitOtherGeneration();
+
+            var accepted   = await Manufacturer().AddOEMProvCert(ChainOf(otherPKI.IssueProvisioningCertificate(pcid), otherPKI, XSD_MsgDefNamespace.ISO15118_2));
+            var refused    = await Manufacturer().AddOEMProvCert(ChainOf(pki.     IssueProvisioningCertificate(pcid), pki,      XSD_MsgDefNamespace.ISO15118_20));
+
+            Assert.Multiple(async () => {
+                Assert.That(accepted.IsSuccess,                       Is.True, accepted.Error?.ToString());
+                Assert.That(accepted.Data?.XSDMsgDefNamespace,        Is.EqualTo(XSD_MsgDefNamespace.ISO15118_20));
+                Assert.That(refused.HTTPStatusCode,                   Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(refused.Error?.FirstMessage,              Does.Contain("secp256r1"));
+                Assert.That((await pcpAPI.Store.Get(pcid)).Count,     Is.EqualTo(1));
+            });
+
+        }
+
+        #endregion
+
+        #region A_new_key_only_ends_the_contracts_of_its_own_generation()
+
+        /// <summary>
+        /// A contract is written against one key. The other one is still in the car.
+        /// </summary>
+        [Test]
+        public async Task A_new_key_only_ends_the_contracts_of_its_own_generation()
+        {
+
+            var otherPKI   = await AdmitOtherGeneration();
+            var car2       = pki.     IssueProvisioningCertificate(pcid);
+            var car20      = otherPKI.IssueProvisioningCertificate(pcid);
+            var lost       = new List<EMA_Id>();
+
+            Task OnLost(PCID _, EMA_Id emaId) { lost.Add(emaId); return Task.CompletedTask; }
+
+            Assert.That((await Manufacturer().AddOEMProvCert(ChainOf(car2,  pki))).     IsSuccess,  Is.True);
+            Assert.That((await Manufacturer().AddOEMProvCert(ChainOf(car20, otherPKI))).IsSuccess,  Is.True);
+
+            var iso20      = NewContract(emaId, car20, For: XSD_MsgDefNamespace.ISO15118_20, PKI: otherPKI);
+
+            await ccpAPI.Store.Add(NewContract(emaId,  car2));
+            await ccpAPI.Store.Add(NewContract(emaId2, car2));
+            await ccpAPI.Store.Add(iso20);
+
+            ccpAPI.OnDefaultContractLost += OnLost;
+
+            try
+            {
+
+                Assert.That((await Manufacturer().AddOEMProvCert(ChainFor())).IsSuccess,  Is.True);
+
+                Assert.Multiple(async () => {
+                    Assert.That((await ccpAPI.Store.Get(emaId)).Select(contract => contract.ContractCertificate),
+                                Is.EqualTo(new[] { iso20.ContractCertificate }));
+                    Assert.That(await ccpAPI.Store.Get(emaId2),                      Is.Empty);
+                    Assert.That((await pcpAPI.Store.Get(pcid)).Count,                Is.EqualTo(2));
+                    Assert.That(lost,                                                Is.Empty, "The default has a contract left.");
+                });
+
+                Assert.That((await Manufacturer().AddOEMProvCert(ChainOf(otherPKI.IssueProvisioningCertificate(pcid), otherPKI))).IsSuccess,  Is.True);
+
+                Assert.Multiple(async () => {
+                    Assert.That(await ccpAPI.Store.GetByVehicle(pcid),               Is.Empty);
+                    Assert.That(lost,                                                Is.EqualTo(new[] { emaId }), "The car is still there, and has no default.");
+                });
+
+            }
+            finally
+            {
+                ccpAPI.OnDefaultContractLost -= OnLost;
+            }
+
+        }
+
+        #endregion
+
+        #region Depublishing_a_vehicle_depublishes_it_for_both_generations()
+
+        /// <summary>
+        /// All that is left of the vehicle goes, including a contract for a generation nobody has
+        /// published a certificate for.
+        /// </summary>
+        [Test]
+        public async Task Depublishing_a_vehicle_depublishes_it_for_both_generations([Values] Boolean BothArePublished)
+        {
+
+            var otherPKI   = await AdmitOtherGeneration();
+            var car2       = pki.     IssueProvisioningCertificate(pcid);
+            var car20      = otherPKI.IssueProvisioningCertificate(pcid);
+            var announced  = new List<XSD_MsgDefNamespace>();
+
+            Task OnDeleted(PCID _, ProvisioningCertificate certificate) { announced.Add(certificate.Generation); return Task.CompletedTask; }
+
+            await Manufacturer().AddOEMProvCert(ChainOf(car2, pki));
+
+            if (BothArePublished)
+                await Manufacturer().AddOEMProvCert(ChainOf(car20, otherPKI));
+
+            await ccpAPI.Store.Add(NewContract(emaId, car2));
+            await ccpAPI.Store.Add(NewContract(emaId, car20, For: XSD_MsgDefNamespace.ISO15118_20, PKI: otherPKI));
+
+            pcpAPI.OnProvisioningCertificateDeleted += OnDeleted;
+
+            try
+            {
+
+                var deleted = await Manufacturer().DeleteOEMProvCert(pcid);
+
+                Assert.Multiple(async () => {
+                    Assert.That(deleted.IsSuccess,                       Is.True, deleted.Error?.ToString());
+                    Assert.That(announced,                               Is.EqualTo(BothArePublished
+                                                                                        ? new[] { XSD_MsgDefNamespace.ISO15118_2, XSD_MsgDefNamespace.ISO15118_20 }
+                                                                                        : [ XSD_MsgDefNamespace.ISO15118_2 ]));
+                    Assert.That(await pcpAPI.Store.Contains(pcid),       Is.False);
+                    Assert.That(await ccpAPI.Store.Get(emaId),           Is.Empty);
+                });
+
+            }
+            finally
+            {
+                pcpAPI.OnProvisioningCertificateDeleted -= OnDeleted;
+            }
 
         }
 

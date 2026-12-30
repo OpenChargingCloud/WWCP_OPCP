@@ -294,6 +294,8 @@ honor and the **clients** must expose:
 | An update "overwrites the existing Contract Certificate with the same EMAID" (`04_contract-certificate-pool.md:36`), but lookups by EMAID may name a generation of ISO 15118 (`ccp.v1.json`), and the generations need certificates on different curves | at most one contract for each generation under an EMAID; a new one overwrites that of its own generation only |
 | `xsdMsgDefNamespace` of a lookup has ISO 15118-2 as its default (`ccp.v1.json`) | without it, a list has the contracts of both, each saying which it is, and where only one can be returned, that is ISO 15118-2 if there is one |
 | `DELETE /signedContractData/{emaid}` cannot name a generation | the contracts for both go; one that cannot be revoked stays, and does not keep the other |
+| `xsdMsgDefNamespace` of a provisioning certificate has ISO 15118-2 as its only value (`pcp.v1.json`), an update "overwrites the existing Provisioning Certificate with the same PCID" (`02_provisioning-certificate-pool.md`), and no operation can say which generation it means; but a vehicle of both generations has a key on each curve | at most one certificate for each generation under a PCID. The curve of the key says which one it is for, whatever was named; only ISO 15118-20 named for a key on secp256r1 is refused. Fetching and looking up take `xsdMsgDefNamespace` as in the contract certificate pool, which is an extension of ours; without it, ISO 15118-2 comes first |
+| `DELETE /provCerts/{pcid}` cannot name a generation | the vehicle goes, with its certificates and contracts for both |
 | Without a V2G root "the CPS will decide" which one to sign under (`cps.v1.json`, `GenerateSignedContractDataRequest`), and the operator is not told which it was | all of them, since the operator has no way to add another one later |
 | ISO 15118-2 has the certificate validated "including the chain from the same field", but the field holds one certificate | the authorities above it come from the provisioning certificate pool |
 
@@ -812,10 +814,27 @@ The Certificate Provisioning Service, the other half of this phase:
 * **`IContractDataStore` has changed**: `Get` and `GetDefault` return a list, and `Remove` takes the contract
   and says whether the default went with it. A store of your own has to follow, and to keep the rules
   above.
-* *Still open:* the provisioning certificate pool has room for one certificate of a vehicle, while a car of
-  both generations has one on each curve. Publishing the second counts as a new key, and takes the
-  contracts of the first with it. Until that changes, our provisioning service can only generate the
-  contract for the generation that was published. The other one has to come from another service.
+* The provisioning certificate pool still had room for one certificate of a vehicle. That is phase 16.
+
+**Phase 16 — done: vehicles with certificates for both generations of ISO 15118.**
+
+* **At most one provisioning certificate for each generation** under a PCID. The first one of the other
+  generation is no new key, so nothing is lost and nobody is told.
+* **The key decides on the generation**, not what was said about it: a manufacturer that keeps to the
+  schema can only say ISO 15118-2 (§5.4).
+* **A new key ends the contracts of its own generation**, and so does a certificate that expires or is
+  revoked. With the last certificate all contracts of the vehicle go, also those for a generation nobody
+  has published it for. As the vehicle may be left without its default now, `OnDefaultContractLost` says so.
+* **The provisioning service wraps against the key of the generation it was asked for**, and refuses when
+  the vehicle has none. `ContractCertificateIssuerDelegate` is told the generation, and `IssuedBy` takes an
+  authority for each, so one service can serve both.
+* **The webhook events about a vehicle name the generation.** They always said ISO 15118-2.
+* **`IProvisioningCertificateStore` has changed**: `Get` returns a list, and `Remove` takes either a vehicle
+  or one certificate. A store of your own has to follow.
+* A manufacturer that moves a vehicle from one generation to the other has to delete it first: publishing
+  only adds the new certificate, and the pool cannot know that the old key is gone.
+* *Still open:* a service that signs for both generations reports the signing certificate of the other one
+  as skipped with every contract it generates, although nothing is wrong with it.
 
 ## 9. Decisions taken (overridable)
 

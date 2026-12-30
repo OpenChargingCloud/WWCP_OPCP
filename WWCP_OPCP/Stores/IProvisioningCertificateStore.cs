@@ -28,11 +28,14 @@ namespace cloud.charging.open.protocols.opcp
     /// What happened when a provisioning certificate was published.
     /// </summary>
     /// <param name="Certificate">The chain as the pool now holds it.</param>
-    /// <param name="Replaced">Whether it took the place of one already there.</param>
+    /// <param name="Replaced">
+    /// Whether it took the place of one already there. The first one for the other generation of
+    /// ISO 15118 does not.
+    /// </param>
     /// <param name="KeyChanged">
-    /// Whether the vehicle's key changed with it. This is the workshop case: a vehicle whose key
-    /// pair was replaced cannot use any contract issued against the old one, and the specification
-    /// has the pool delete them rather than leave them to fail at a charging station.
+    /// Whether the vehicle's key for this generation changed with it. This is the workshop case: a
+    /// vehicle whose key pair was replaced cannot use any contract issued against the old one, and the
+    /// specification has the pool delete them rather than leave them to fail at a charging station.
     /// </param>
     public sealed record ProvisioningCertificateStored(ProvisioningCertificate  Certificate,
                                                        Boolean                  Replaced,
@@ -42,37 +45,51 @@ namespace cloud.charging.open.protocols.opcp
     /// <summary>
     /// Where a Provisioning Certificate Pool keeps the certificates vehicles were born with.
     /// </summary>
+    /// <remarks>
+    /// The generations of ISO 15118 need keys on different curves, so a vehicle that speaks both has
+    /// two certificates with the same PCID. There is at most one for each generation (see
+    /// <see cref="ProvisioningCertificate.Generation"/>).
+    /// </remarks>
     public interface IProvisioningCertificateStore
     {
 
         /// <summary>
-        /// Publish a provisioning certificate, replacing whatever was there for the same vehicle.
+        /// Publish a provisioning certificate, replacing whatever was there for the same vehicle and
+        /// the same generation of ISO 15118.
         /// </summary>
         /// <param name="Certificate">A validated provisioning certificate chain.</param>
         Task<ProvisioningCertificateStored> Add(ProvisioningCertificate Certificate);
 
         /// <summary>
-        /// Return the provisioning certificate of the given vehicle, or null.
+        /// Return the provisioning certificates of the given vehicle: none, one, or one for each
+        /// generation of ISO 15118, that for ISO 15118-2 first.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
-        Task<ProvisioningCertificate?> Get(PCID PCID);
+        Task<IReadOnlyList<ProvisioningCertificate>> Get(PCID PCID);
 
         /// <summary>
-        /// Whether the pool holds a certificate for the given vehicle.
+        /// Whether the pool holds a certificate for the given vehicle, of whatever generation.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
         Task<Boolean> Contains(PCID PCID);
 
         /// <summary>
-        /// Depublish the provisioning certificate of the given vehicle.
+        /// Depublish a vehicle, with all of its provisioning certificates.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
+        /// <returns>What was removed, which is nothing when the vehicle was not there.</returns>
+        Task<IReadOnlyList<ProvisioningCertificate>> Remove(PCID PCID);
+
+        /// <summary>
+        /// Depublish one provisioning certificate, and leave the one for the other generation of
+        /// ISO 15118 alone.
+        /// </summary>
         /// <param name="Certificate">
-        /// When given, it is only depublished while it is still this one, and not one that has
-        /// replaced it in the meantime.
+        /// A provisioning certificate. It is only depublished while it is still there, and not one
+        /// that has replaced it in the meantime.
         /// </param>
-        /// <returns>What was removed, or null when there was nothing.</returns>
-        Task<ProvisioningCertificate?> Remove(PCID PCID, ProvisioningCertificate? Certificate = null);
+        /// <returns>What was removed, or null when it was not there any more.</returns>
+        Task<ProvisioningCertificate?> Remove(ProvisioningCertificate Certificate);
 
         /// <summary>
         /// All vehicles the pool holds a certificate for, optionally of one manufacturer only.
@@ -91,7 +108,15 @@ namespace cloud.charging.open.protocols.opcp
 
         #region Data
 
-        private readonly ConcurrentDictionary<PCID, ProvisioningCertificate> certificates = [];
+        /// <summary>
+        /// The certificates of each vehicle, never none.
+        /// </summary>
+        private readonly ConcurrentDictionary<PCID, IReadOnlyList<ProvisioningCertificate>>  certificates  = [];
+
+        /// <summary>
+        /// Held by everything that decides what to write from what is already there.
+        /// </summary>
+        private readonly Lock                                                                writing       = new ();
 
         #endregion
 
@@ -109,7 +134,8 @@ namespace cloud.charging.open.protocols.opcp
         #region Add     (Certificate)
 
         /// <summary>
-        /// Publish a provisioning certificate, replacing whatever was there for the same vehicle.
+        /// Publish a provisioning certificate, replacing whatever was there for the same vehicle and
+        /// the same generation of ISO 15118.
         /// </summary>
         /// <param name="Certificate">A validated provisioning certificate chain.</param>
         public Task<ProvisioningCertificateStored> Add(ProvisioningCertificate Certificate)
@@ -119,17 +145,25 @@ namespace cloud.charging.open.protocols.opcp
                            ?? throw new ArgumentException("The given certificate does not name a vehicle!",
                                                           nameof(Certificate));
 
-            certificates.TryGetValue(pcid, out var previous);
+            lock (writing)
+            {
 
-            certificates[pcid] = Certificate;
+                var held      = certificates.GetValueOrDefault(pcid, []);
+                var previous  = held.FirstOrDefault(certificate => certificate.Generation.IsSameGenerationAs(Certificate.Generation));
 
-            return Task.FromResult(
-                       new ProvisioningCertificateStored(
-                           Certificate,
-                           previous is not null,
-                           previous is not null && !previous.HasSameKeyAs(Certificate)
-                       )
-                   );
+                certificates[pcid] = [.. held.Where  (certificate => !ReferenceEquals(certificate, previous)).
+                                              Append (Certificate).
+                                              OrderBy(certificate => certificate.Generation.IsISO15118_2 ? 0 : 1)];
+
+                return Task.FromResult(
+                           new ProvisioningCertificateStored(
+                               Certificate,
+                               previous is not null,
+                               previous is not null && !previous.HasSameKeyAs(Certificate)
+                           )
+                       );
+
+            }
 
         }
 
@@ -138,23 +172,20 @@ namespace cloud.charging.open.protocols.opcp
         #region Get     (PCID)
 
         /// <summary>
-        /// Return the provisioning certificate of the given vehicle, or null.
+        /// Return the provisioning certificates of the given vehicle: none, one, or one for each
+        /// generation of ISO 15118, that for ISO 15118-2 first.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
-        public Task<ProvisioningCertificate?> Get(PCID PCID)
+        public Task<IReadOnlyList<ProvisioningCertificate>> Get(PCID PCID)
 
-            => Task.FromResult(
-                   certificates.TryGetValue(PCID, out var certificate)
-                       ? certificate
-                       : null
-               );
+            => Task.FromResult(certificates.GetValueOrDefault(PCID, []));
 
         #endregion
 
         #region Contains(PCID)
 
         /// <summary>
-        /// Whether the pool holds a certificate for the given vehicle.
+        /// Whether the pool holds a certificate for the given vehicle, of whatever generation.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
         public Task<Boolean> Contains(PCID PCID)
@@ -163,31 +194,56 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region Remove  (PCID, Certificate = null)
+        #region Remove  (PCID)
 
         /// <summary>
-        /// Depublish the provisioning certificate of the given vehicle.
+        /// Depublish a vehicle, with all of its provisioning certificates.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
-        /// <param name="Certificate">When given, only while it is still this one.</param>
-        public Task<ProvisioningCertificate?> Remove(PCID                      PCID,
-                                                     ProvisioningCertificate?  Certificate   = null)
+        public Task<IReadOnlyList<ProvisioningCertificate>> Remove(PCID PCID)
+        {
+            lock (writing)
+            {
+                return Task.FromResult(
+                           certificates.TryRemove(PCID, out var gone)
+                               ? gone
+                               : []
+                       );
+            }
+        }
+
+        #endregion
+
+        #region Remove  (Certificate)
+
+        /// <summary>
+        /// Depublish one provisioning certificate, and leave the one for the other generation of
+        /// ISO 15118 alone.
+        /// </summary>
+        /// <param name="Certificate">A provisioning certificate, which is only removed while it is still there.</param>
+        public Task<ProvisioningCertificate?> Remove(ProvisioningCertificate Certificate)
         {
 
-            if (Certificate is not null)
-                return Task.FromResult(
-                           certificates.TryGetValue(PCID, out var current)                             &&
-                           current.VehicleCertificate == Certificate.VehicleCertificate                &&
-                           certificates.TryRemove(new KeyValuePair<PCID, ProvisioningCertificate>(PCID, current))
-                               ? current
-                               : null
-                       );
+            if (Certificate.PCID is not PCID pcid)
+                return Task.FromResult<ProvisioningCertificate?>(null);
 
-            return Task.FromResult(
-                       certificates.TryRemove(PCID, out var certificate)
-                           ? certificate
-                           : null
-                   );
+            lock (writing)
+            {
+
+                var held  = certificates.GetValueOrDefault(pcid, []);
+                var gone  = held.FirstOrDefault(certificate => certificate.VehicleCertificate == Certificate.VehicleCertificate);
+
+                if (gone is null)
+                    return Task.FromResult<ProvisioningCertificate?>(null);
+
+                if (held.Count == 1)
+                    certificates.TryRemove(pcid, out _);
+                else
+                    certificates[pcid] = [.. held.Where(certificate => !ReferenceEquals(certificate, gone))];
+
+                return Task.FromResult<ProvisioningCertificate?>(gone);
+
+            }
 
         }
 

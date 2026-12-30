@@ -91,9 +91,9 @@ namespace cloud.charging.open.protocols.opcp
         public PnCCertificate?              SubCA2Certificate                 { get; }
 
         /// <summary>
-        /// The ISO 15118 generation. Only 15118-2 is admitted here today - the enumeration in
-        /// the schema has exactly one member, which is what keeps -20 provisioning certificates
-        /// out of this pool for now.
+        /// The ISO 15118 generation, as whoever sent this certificate named it. What it really is
+        /// for says <see cref="Generation"/>: the enumeration in the schema has ISO 15118-2 as its
+        /// only member, so a manufacturer that keeps to it cannot name any other.
         /// </summary>
         [Optional]
         public XSD_MsgDefNamespace?         XSDMsgDefNamespace                { get; }
@@ -125,6 +125,29 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         public PCID?                        PCID
             => opcp.PCID.TryParse(VehicleCertificate.CommonName);
+
+        /// <summary>
+        /// The generation of ISO 15118 this certificate is for. Each has curves of its own, so the
+        /// key of the vehicle tells, whatever was said about it. Only for a key that neither of them
+        /// knows there is nothing else to go by.
+        /// </summary>
+        public XSD_MsgDefNamespace          Generation
+        {
+            get
+            {
+
+                var curve = VehicleCertificate.SignatureAlgorithm;
+
+                if (curve == SignatureAlgorithm.secp256r1)
+                    return XSD_MsgDefNamespace.ISO15118_2;
+
+                if (curve == SignatureAlgorithm.secp521r1 || curve == SignatureAlgorithm.ed448)
+                    return XSD_MsgDefNamespace.ISO15118_20;
+
+                return XSDMsgDefNamespace ?? XSD_MsgDefNamespace.ISO15118_2;
+
+            }
+        }
 
         /// <summary>
         /// The intermediates, nearest the vehicle first - the order a chain is walked in.
@@ -212,7 +235,8 @@ namespace cloud.charging.open.protocols.opcp
         #region WithRoot(RootCertificate)
 
         /// <summary>
-        /// Return this chain as a pool holds it: with the trust anchor it was found to have.
+        /// Return this chain as a pool holds it: with the trust anchor it was found to have, and
+        /// with the generation of ISO 15118 it really is for.
         /// </summary>
         /// <param name="RootCertificate">The trust anchor.</param>
         public ProvisioningCertificate WithRoot(PnCCertificate RootCertificate)
@@ -220,7 +244,7 @@ namespace cloud.charging.open.protocols.opcp
             => new (VehicleCertificate,
                     SubCA1Certificate,
                     SubCA2Certificate,
-                    XSDMsgDefNamespace,
+                    Generation,
                     V2GRootAuthorityKeyIdentifiers,
                     PreviousPCID,
                     RootCertificate);
@@ -387,7 +411,7 @@ namespace cloud.charging.open.protocols.opcp
                                      ? new JProperty("subCA2Certificate",             SubCA2Certificate.Base64)
                                      : null,
 
-                                 new JProperty("xsdMsgDefNamespace",                  (XSDMsgDefNamespace ?? XSD_MsgDefNamespace.ISO15118_2).ToString()),
+                                 new JProperty("xsdMsgDefNamespace",                  (XSDMsgDefNamespace ?? Generation).ToString()),
 
                                  V2GRootAuthorityKeyIdentifiers.Any()
                                      ? new JProperty("v2gRootAuthorityKeyIdentifiers", new JArray(V2GRootAuthorityKeyIdentifiers))
