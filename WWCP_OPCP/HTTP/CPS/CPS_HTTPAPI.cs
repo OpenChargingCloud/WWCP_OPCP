@@ -143,8 +143,8 @@ namespace cloud.charging.open.protocols.opcp
         /// nothing, so somebody here has to see to that.
         ///
         /// This is raised for every contract again, until the certificate has been replaced. It is
-        /// not raised for a certificate that cannot sign a contract because it is for the other
-        /// generation of ISO 15118.
+        /// not raised for the certificates for the other generation of ISO 15118, as long as there is
+        /// one for that of the contract.
         /// </summary>
         public event Func<SkippedSigner, Task>?                OnSignerSkipped;
 
@@ -545,6 +545,7 @@ namespace cloud.charging.open.protocols.opcp
             // There is room for one signature in the answer.
             var (signers, refusal) = await SelectSigners(Request,
                                                          emaId.Value,
+                                                         SignRequest.XSDMsgDefNamespace,
                                                          SignRequest.CpsV2GRootCertificateFingerprint,
                                                          OnlyOne: true);
 
@@ -695,8 +696,9 @@ namespace cloud.charging.open.protocols.opcp
             #region Certificates to sign with, and an authority to issue with
 
             var (signers, refusal) = await SelectSigners(Request,
-                                                                 GenerateRequest.EMAId,
-                                                                 GenerateRequest.CpsV2GRootCertificateFingerprint);
+                                                         GenerateRequest.EMAId,
+                                                         GenerateRequest.XSDMsgDefNamespace,
+                                                         GenerateRequest.CpsV2GRootCertificateFingerprint);
 
             if (signers.Length == 0)
                 return refusal!;
@@ -770,25 +772,19 @@ namespace cloud.charging.open.protocols.opcp
                     }
                     catch (NotSupportedException e)
                     {
-                        // One root may be for the other generation of ISO 15118. That is no reason
-                        // to withhold the contract from the cars of the others.
+                        // That one certificate cannot sign, because it is too large for example, is no
+                        // reason to withhold the contract from the cars of the other roots.
                         unsupported ??= e.Message;
 
-                        // Nor is it any reason to tell somebody. A certificate of the same generation
-                        // that still cannot sign is.
-                        if (XSD_MsgDefNamespace.ForKeysOn(signer.Certificate.SignatureAlgorithm)?.
-                                                IsSameGenerationAs(GenerateRequest.XSDMsgDefNamespace) != false)
-                        {
-                            unsuitable.Add(
-                                new SkippedSigner(
-                                    signer.Certificate,
-                                    signer.Root.Certificate,
-                                    GenerateRequest.EMAId,
-                                    SkippedSignerReason.UnsuitableForThisContract,
-                                    e.Message
-                                )
-                            );
-                        }
+                        unsuitable.Add(
+                            new SkippedSigner(
+                                signer.Certificate,
+                                signer.Root.Certificate,
+                                GenerateRequest.EMAId,
+                                SkippedSignerReason.UnsuitableForThisContract,
+                                e.Message
+                            )
+                        );
                     }
                 }
 
@@ -854,7 +850,7 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region (private) SelectSigners(Request, EMAId, Fingerprint, OnlyOne = false)
+        #region (private) SelectSigners(Request, EMAId, Generation, Fingerprint, OnlyOne = false)
 
         /// <summary>
         /// Pick the certificates to sign with: the one anchored to the V2G root the operator named,
@@ -863,10 +859,15 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         /// <param name="Request">The HTTP request.</param>
         /// <param name="EMAId">The contract to sign.</param>
+        /// <param name="Generation">The generation of ISO 15118 to sign for.</param>
         /// <param name="Fingerprint">The V2G root the operator named, if any.</param>
         /// <param name="OnlyOne">Whether the first good one is enough.</param>
         /// <returns>The signers, or why there are none.</returns>
         /// <remarks>
+        /// A service may have certificates for both generations of ISO 15118. Those for the other one
+        /// cannot sign this contract, so they only count when there is nothing else, and then it is for
+        /// the codec to say why they do not fit.
+        ///
         /// Certificates nobody would accept are never signed with, whether the operator asked for
         /// their root or not, and each of them is reported by <see cref="OnSignerSkipped"/>.
         ///
@@ -876,23 +877,32 @@ namespace cloud.charging.open.protocols.opcp
         /// verify.
         /// </remarks>
         private async Task<(IssuedCertificate[] Signers, HTTPResponse? Response)>
-            SelectSigners(HTTPRequest  Request,
-                          EMA_Id       EMAId,
-                          String?      Fingerprint,
-                          Boolean      OnlyOne   = false)
+            SelectSigners(HTTPRequest          Request,
+                          EMA_Id               EMAId,
+                          XSD_MsgDefNamespace  Generation,
+                          String?              Fingerprint,
+                          Boolean              OnlyOne   = false)
         {
 
-            var     now      = DateTimeOffset.UtcNow;
-            var     signers  = new List<IssuedCertificate>();
-            String? why      = null;
+            var     now         = DateTimeOffset.UtcNow;
+            var     signers     = new List<IssuedCertificate>();
+            String? why         = null;
 
             // While a certificate is being replaced, there may be two for the same root.
-            foreach (var signer in (await Signers.GetAll()).
-                                       Where     (signer => Fingerprint.IsNullOrEmpty() ||
-                                                            signer.Root.Certificate.SHA256Fingerprint.Equals(Fingerprint, StringComparison.OrdinalIgnoreCase)).
-                                       Prepend   (await Signers.Get(Fingerprint)).
-                                       OfType<IssuedCertificate>().
-                                       DistinctBy(signer => signer.Certificate.SHA256Fingerprint))
+            var     candidates  = (await Signers.GetAll()).
+                                      Where     (signer => Fingerprint.IsNullOrEmpty() ||
+                                                           signer.Root.Certificate.SHA256Fingerprint.Equals(Fingerprint, StringComparison.OrdinalIgnoreCase)).
+                                      Prepend   (await Signers.Get(Fingerprint)).
+                                      OfType<IssuedCertificate>().
+                                      DistinctBy(signer => signer.Certificate.SHA256Fingerprint).
+                                      ToArray();
+
+            var     fitting     = candidates.
+                                      Where     (signer => XSD_MsgDefNamespace.ForKeysOn(signer.Certificate.SignatureAlgorithm)?.
+                                                                               IsSameGenerationAs(Generation) == true).
+                                      ToArray();
+
+            foreach (var signer in fitting.Length > 0 ? fitting : candidates)
             {
 
                 if (ProblemWith(signer.Certificate, now) is var (reason, description))

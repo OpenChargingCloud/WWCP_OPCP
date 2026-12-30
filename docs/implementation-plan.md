@@ -836,8 +836,11 @@ The Certificate Provisioning Service, the other half of this phase:
   or one certificate. A store of your own has to follow.
 * A manufacturer that moves a vehicle from one generation to the other has to delete it first: publishing
   only adds the new certificate, and the pool cannot know that the old key is gone.
-* **A signing certificate for the other generation is no longer reported as skipped**, as nothing is wrong
-  with it. One of the same generation that cannot sign still is.
+* **The provisioning service signs with a certificate of the generation it was asked for**, also when an
+  operator brings its own contract and names no V2G root. It used to take the first one and to refuse when
+  that was for the other generation. Certificates for the other one are not reported as skipped, as nothing
+  is wrong with them. One of the same generation that cannot sign still is.
+* **`cps/signer` says which generation a certificate is for**, by its key. It always said ISO 15118-2.
 
 ## 9. Decisions taken (overridable)
 

@@ -390,6 +390,124 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
 
         #endregion
 
+        #region An_operators_own_contract_is_signed_for_its_generation(OnlyAnExpiredOne)
+
+        /// <summary>
+        /// The operator names no V2G root, and the first signing certificate of the service is for the
+        /// other generation of ISO 15118. The service has to take the one that fits. When that one has
+        /// expired, it says so, rather than that the other one does not fit.
+        /// </summary>
+        [Test]
+        public async Task An_operators_own_contract_is_signed_for_its_generation([Values] Boolean OnlyAnExpiredOne)
+        {
+
+            var otherCurve  = new PnCTestPKI(isISO15118_20 ? SignatureAlgorithm.secp256r1 : SignatureAlgorithm.secp521r1, "Other");
+            var fitting     = OnlyAnExpiredOne
+                                  ? pki.IssueCPSSigningCertificate(LifeTime: TimeSpan.FromMilliseconds(1))
+                                  : cpsSigner;
+
+            var contract    = pki.IssueContractCertificate(emaId, true);
+            var subCAs      = contract.SubCAs.ToArray();
+            var wrapped     = ContractKeyCrypto.Wrap(contract.PrivateKey,
+                                                     contract.Certificate,
+                                                     pki.IssueProvisioningCertificate(pcid).Certificate);
+
+            await WithSigners([ otherCurve.IssueCPSSigningCertificate(), fitting ], async mobilityOperator => {
+
+                var signed = await mobilityOperator.SignContractData(
+                                       new ContractData(
+                                           contract.Certificate,
+                                           subCAs[^1],
+                                           wrapped.EncryptedPrivateKey,
+                                           wrapped.DHPublicKey,
+                                           subCAs.Length > 1 ? subCAs[0] : null,
+                                           emaId
+                                       ),
+                                       XSDMsgDefNamespace:  MsgDefNamespace
+                                   );
+
+                if (OnlyAnExpiredOne)
+                    Assert.Multiple(() => {
+                        Assert.That(signed.HTTPStatusCode,     Is.EqualTo(HTTPStatusCode.InternalServerError));
+                        Assert.That(signed.Error?.ToString(),  Does.Contain("expired at"));
+                    });
+
+                else
+                {
+                    Assert.That(signed.IsSuccess,                               Is.True, signed.Error?.ToString());
+                    Assert.That(signed.Data!.CpsV2GRootCertificateFingerprint,  Is.EqualTo(pki.V2GRoot.Certificate.SHA256Fingerprint));
+                }
+
+            });
+
+        }
+
+        #endregion
+
+        #region The_published_signers_say_which_generation_they_are_for()
+
+        /// <summary>
+        /// An operator reads this list to find the V2G root to name.
+        /// </summary>
+        [Test]
+        public async Task The_published_signers_say_which_generation_they_are_for()
+        {
+
+            var otherCurve  = new PnCTestPKI(isISO15118_20 ? SignatureAlgorithm.secp256r1 : SignatureAlgorithm.secp521r1, "Other");
+
+            await WithSigners([ otherCurve.IssueCPSSigningCertificate(), cpsSigner ], async mobilityOperator => {
+
+                var published = await mobilityOperator.GetAllCpsSigners();
+
+                Assert.That(published.IsSuccess,  Is.True, published.Error?.ToString());
+
+                Assert.That(published.Data!.Select(signer => (signer.CpsV2GRootCertificateFingerprint, signer.XSDMsgDefNamespace)),
+                            Is.EqualTo(new[] {
+                                (otherCurve.V2GRoot.Certificate.SHA256Fingerprint, isISO15118_20 ? XSD_MsgDefNamespace.ISO15118_2 : XSD_MsgDefNamespace.ISO15118_20),
+                                (pki.       V2GRoot.Certificate.SHA256Fingerprint, MsgDefNamespace)
+                            }));
+
+            });
+
+        }
+
+        #endregion
+
+        #region (private) WithSigners(Signers, Do)
+
+        /// <summary>
+        /// Run a provisioning service that signs with the given certificates, and an operator that
+        /// talks to it.
+        /// </summary>
+        private async Task WithSigners(IssuedCertificate[]         Signers,
+                                       Func<CPS_HTTPClient, Task>  Do)
+        {
+
+            var server = await HTTPServer.StartNew();
+
+            try
+            {
+
+                _ = new CPS_HTTPAPI(server,
+                                    new InMemoryCpsSignerStore(Signers),
+                                    Codec:                 Codec,
+                                    AccessTokenValidator:  tokenIssuer);
+
+                await Do(new CPS_HTTPClient(
+                             URL.Parse($"http://127.0.0.1:{server.TCPPort}"),
+                             TokenFor([ OPCPRole.MO_ExternalPKI, OPCPRole.MO_V2GPKI ], null, [ emaId.ProviderId ])
+                         ));
+
+            }
+            finally
+            {
+                await server.Stop();
+            }
+
+        }
+
+        #endregion
+
         #region (private) TooLarge(PKI)
 
         /// <summary>

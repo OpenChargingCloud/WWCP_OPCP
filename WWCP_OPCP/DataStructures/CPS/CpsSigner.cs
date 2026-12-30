@@ -168,11 +168,11 @@ namespace cloud.charging.open.protocols.opcp
         /// <summary>
         /// Describe an issued signing certificate as the discovery interface publishes it.
         ///
-        /// Everything but the ISO generation is read off the certificate and the path it was
-        /// issued along, so a published signer cannot describe itself incorrectly.
+        /// Everything is read off the certificate and the path it was issued along, so a published
+        /// signer cannot describe itself incorrectly. The generation of ISO 15118 is that of its key.
         /// </summary>
         /// <param name="Signer">A signing certificate, together with the path it was issued along.</param>
-        /// <param name="XSDMsgDefNamespace">The ISO 15118 generation.</param>
+        /// <param name="XSDMsgDefNamespace">The ISO 15118 generation, for a key that does not tell.</param>
         public static CpsSigner From(IssuedCertificate     Signer,
                                      XSD_MsgDefNamespace?  XSDMsgDefNamespace   = null)
         {
@@ -186,7 +186,7 @@ namespace cloud.charging.open.protocols.opcp
                        Signer.Root.Certificate.SubjectName,
                        subCAs.Length > 0 ? subCAs[^1] : null,
                        subCAs.Length > 1 ? subCAs[0]  : null,
-                       XSDMsgDefNamespace
+                       XSD_MsgDefNamespace.ForKeysOn(Signer.Certificate.SignatureAlgorithm) ?? XSDMsgDefNamespace
                    );
 
         }
