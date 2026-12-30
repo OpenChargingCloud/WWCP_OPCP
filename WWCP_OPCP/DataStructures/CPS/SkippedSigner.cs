@@ -46,8 +46,9 @@ namespace cloud.charging.open.protocols.opcp
         NotAProvisioningService,
 
         /// <summary>
-        /// The certificate cannot sign this contract, most likely because it is for the other
-        /// generation of ISO 15118. In a service that has roots for both, this is as it should be.
+        /// The certificate cannot sign this contract, although it is for the same generation of
+        /// ISO 15118. It may be too large for a message to a vehicle, for example. One for the other
+        /// generation is not reported: in a service that has roots for both, that is as it should be.
         /// </summary>
         UnsuitableForThisContract
 

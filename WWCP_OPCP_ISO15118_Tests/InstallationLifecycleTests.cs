@@ -314,14 +314,17 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
 
         /// <summary>
         /// The service has a third root, for the other generation of ISO 15118. It cannot sign this
-        /// contract under that one, and does not let that keep it from the others.
+        /// contract under that one, does not let that keep it from the others, and tells nobody, as
+        /// nothing is wrong. A fourth one has a certificate that is too large for a message to a
+        /// vehicle, and that somebody has to know.
         /// </summary>
         [Test]
-        public async Task A_contract_reaches_the_vehicles_of_every_root_the_service_signs_under()
+        public async Task A_contract_reaches_the_vehicles_of_every_root_the_service_signs_under([Values] Boolean OneIsTooLarge)
         {
 
             var elsewhere   = new PnCTestPKI(pki.Algorithm, "Elsewhere");
             var otherCurve  = new PnCTestPKI(isISO15118_20 ? SignatureAlgorithm.secp256r1 : SignatureAlgorithm.secp521r1, "Other");
+            var tooLarge    = TooLarge(new PnCTestPKI(pki.Algorithm, "Large"));
             var server      = await HTTPServer.StartNew();
             var skipped     = new List<SkippedSigner>();
 
@@ -331,9 +334,10 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
             {
 
                 var service   = new CPS_HTTPAPI(server,
-                                                new InMemoryCpsSignerStore(otherCurve.IssueCPSSigningCertificate(),
-                                                                           cpsSigner,
-                                                                           elsewhere. IssueCPSSigningCertificate()),
+                                                new InMemoryCpsSignerStore([ otherCurve.IssueCPSSigningCertificate(),
+                                                                             cpsSigner,
+                                                                             elsewhere. IssueCPSSigningCertificate(),
+                                                                             .. OneIsTooLarge ? [ tooLarge ] : Array.Empty<IssuedCertificate>() ]),
                                                 Codec:                      Codec,
                                                 ContractCertificatePool:    ccpAPI.Store,
                                                 Vehicles:                   pcpAPI.Store,
@@ -367,7 +371,9 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
             Assert.That((await ccpAPI.Store.Get(emaId)).Single().Signatures,  Has.Exactly(2).Items);
 
             Assert.That(skipped.Select(signer => (signer.V2GRoot, signer.Reason)),
-                        Is.EqualTo(new[] { (otherCurve.V2GRoot.Certificate, SkippedSignerReason.UnsuitableForThisContract) }));
+                        Is.EqualTo(OneIsTooLarge
+                                       ? new[] { (tooLarge.Root.Certificate, SkippedSignerReason.UnsuitableForThisContract) }
+                                       : []));
 
             foreach (var root in new[] { pki.V2GRoot.Certificate, elsewhere.V2GRoot.Certificate })
             {
@@ -379,6 +385,43 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
                 Assert.That(EMA_Id.Parse(Install(installed.Data.CertificateInstallationRes)),  Is.EqualTo(emaId));
 
             }
+
+        }
+
+        #endregion
+
+        #region (private) TooLarge(PKI)
+
+        /// <summary>
+        /// A good signing certificate that neither generation of ISO 15118 has room for, because of a
+        /// long comment. A PKI here has no way to issue one.
+        /// </summary>
+        private static IssuedCertificate TooLarge(PnCTestPKI PKI)
+        {
+
+            var usual      = PKI.IssueCPSSigningCertificate();
+            var template   = new Org.BouncyCastle.X509.X509Certificate(usual.Certificate.DER);
+            var generator  = new Org.BouncyCastle.X509.X509V3CertificateGenerator();
+
+            generator.SetSerialNumber(template.SerialNumber.Add(Org.BouncyCastle.Math.BigInteger.One));
+            generator.SetIssuerDN    (template.IssuerDN);
+            generator.SetSubjectDN   (template.SubjectDN);
+            generator.SetPublicKey   (usual.PublicKey);
+            generator.SetNotBefore   (template.NotBefore);
+            generator.SetNotAfter    (template.NotAfter);
+            generator.AddExtension   (Org.BouncyCastle.Asn1.Misc.MiscObjectIdentifiers.NetscapeCertComment,
+                                      false,
+                                      new Org.BouncyCastle.Asn1.DerIA5String(new String('x', 1600)));
+
+            return new IssuedCertificate(
+                       PnCCertificate.From(
+                           generator.Generate(
+                               new Org.BouncyCastle.Crypto.Operators.Asn1SignatureFactory("SHA512withECDSA", usual.Issuer!.PrivateKey)
+                           )
+                       ),
+                       usual.KeyPair,
+                       usual.Issuer
+                   );
 
         }
 

@@ -792,8 +792,9 @@ The Certificate Provisioning Service, the other half of this phase:
 * **Signers no car would accept are left out**: expired, not `DC=CPS`, or on the curve of the other
   generation of ISO 15118. If none is left, the request is refused.
 * **`OnSignerSkipped` reports each of them**, with its V2G root, the contract and the reason, for every
-  contract anew. `UnsuitableForThisContract` is normal in a service with roots for both generations; the
-  other reasons need somebody to act. A listener that throws is logged and does not cost the contract.
+  contract anew, except those that are only for the other generation: that is normal in a service with
+  roots for both, and every reason that is reported needs somebody to act. A listener that throws is logged
+  and does not cost the contract.
 * **It never signs with a certificate that is expired, not valid yet or not `DC=CPS`**, not even when the
   operator names its root or brings its own contract: that is a 500 with the reason, and is reported as
   well. Another certificate for the same root is used if there is one. `cps/signer` still lists them all,
@@ -835,8 +836,8 @@ The Certificate Provisioning Service, the other half of this phase:
   or one certificate. A store of your own has to follow.
 * A manufacturer that moves a vehicle from one generation to the other has to delete it first: publishing
   only adds the new certificate, and the pool cannot know that the old key is gone.
-* *Still open:* a service that signs for both generations reports the signing certificate of the other one
-  as skipped with every contract it generates, although nothing is wrong with it.
+* **A signing certificate for the other generation is no longer reported as skipped**, as nothing is wrong
+  with it. One of the same generation that cannot sign still is.
 
 ## 9. Decisions taken (overridable)
 

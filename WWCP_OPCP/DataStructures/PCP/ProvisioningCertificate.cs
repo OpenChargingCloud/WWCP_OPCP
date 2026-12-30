@@ -132,22 +132,9 @@ namespace cloud.charging.open.protocols.opcp
         /// knows there is nothing else to go by.
         /// </summary>
         public XSD_MsgDefNamespace          Generation
-        {
-            get
-            {
-
-                var curve = VehicleCertificate.SignatureAlgorithm;
-
-                if (curve == SignatureAlgorithm.secp256r1)
-                    return XSD_MsgDefNamespace.ISO15118_2;
-
-                if (curve == SignatureAlgorithm.secp521r1 || curve == SignatureAlgorithm.ed448)
-                    return XSD_MsgDefNamespace.ISO15118_20;
-
-                return XSDMsgDefNamespace ?? XSD_MsgDefNamespace.ISO15118_2;
-
-            }
-        }
+            => XSD_MsgDefNamespace.ForKeysOn(VehicleCertificate.SignatureAlgorithm)
+                   ?? XSDMsgDefNamespace
+                   ?? XSD_MsgDefNamespace.ISO15118_2;
 
         /// <summary>
         /// The intermediates, nearest the vehicle first - the order a chain is walked in.

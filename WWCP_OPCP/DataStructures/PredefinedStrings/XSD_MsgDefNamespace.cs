@@ -251,6 +251,25 @@ namespace cloud.charging.open.protocols.opcp
         #endregion
 
 
+        #region (static) ForKeysOn(Curve)
+
+        /// <summary>
+        /// The generation of ISO 15118 that has its keys on the given curve, as each has curves of its
+        /// own. Null for a curve that neither of them knows.
+        /// </summary>
+        /// <param name="Curve">The curve of a key.</param>
+        public static XSD_MsgDefNamespace? ForKeysOn(SignatureAlgorithm? Curve)
+
+            => Curve == SignatureAlgorithm.secp256r1
+                   ? ISO15118_2
+
+             : Curve == SignatureAlgorithm.secp521r1 || Curve == SignatureAlgorithm.ed448
+                   ? ISO15118_20
+
+             : null;
+
+        #endregion
+
         #region ISO version path segments
 
         /// <summary>

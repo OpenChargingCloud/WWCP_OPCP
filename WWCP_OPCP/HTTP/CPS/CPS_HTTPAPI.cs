@@ -142,7 +142,9 @@ namespace cloud.charging.open.protocols.opcp
         /// others the operator is not told, and vehicles that know only this one's V2G root get
         /// nothing, so somebody here has to see to that.
         ///
-        /// This is raised for every contract again, until the certificate has been replaced.
+        /// This is raised for every contract again, until the certificate has been replaced. It is
+        /// not raised for a certificate that cannot sign a contract because it is for the other
+        /// generation of ISO 15118.
         /// </summary>
         public event Func<SkippedSigner, Task>?                OnSignerSkipped;
 
@@ -772,15 +774,21 @@ namespace cloud.charging.open.protocols.opcp
                         // to withhold the contract from the cars of the others.
                         unsupported ??= e.Message;
 
-                        unsuitable.Add(
-                            new SkippedSigner(
-                                signer.Certificate,
-                                signer.Root.Certificate,
-                                GenerateRequest.EMAId,
-                                SkippedSignerReason.UnsuitableForThisContract,
-                                e.Message
-                            )
-                        );
+                        // Nor is it any reason to tell somebody. A certificate of the same generation
+                        // that still cannot sign is.
+                        if (XSD_MsgDefNamespace.ForKeysOn(signer.Certificate.SignatureAlgorithm)?.
+                                                IsSameGenerationAs(GenerateRequest.XSDMsgDefNamespace) != false)
+                        {
+                            unsuitable.Add(
+                                new SkippedSigner(
+                                    signer.Certificate,
+                                    signer.Root.Certificate,
+                                    GenerateRequest.EMAId,
+                                    SkippedSignerReason.UnsuitableForThisContract,
+                                    e.Message
+                                )
+                            );
+                        }
                     }
                 }
 
