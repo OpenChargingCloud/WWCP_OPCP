@@ -77,7 +77,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
         public async Task RemoveContracts()
         {
             foreach (var contract in new[] { emaId, emaId2 })
-                await ccpAPI.Store.Remove(contract);
+                await TakeOutOfThePool(contract);
         }
 
 
@@ -167,7 +167,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
             });
 
-            Assert.That(await ccpAPI.Store.Get(emaId),  Is.Null,
+            Assert.That(await ccpAPI.Store.Get(emaId),  Is.Empty,
                         "Without a PCID nothing is filed - the operator files it itself.");
 
         }
@@ -444,7 +444,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                 Assert.That(signed.Data!.EMAId,     Is.EqualTo(emaId));
             });
 
-            Assert.That(await ccpAPI.Store.Get(emaId),  Is.Null,
+            Assert.That(await ccpAPI.Store.Get(emaId),  Is.Empty,
                         "This one never files anything, even with a PCID.");
 
         }
@@ -471,7 +471,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
             Assert.That(forwarded.IsSuccess,  Is.True, forwarded.Error?.ToString());
 
-            var filed = await ccpAPI.Store.Get(emaId);
+            var filed = (await ccpAPI.Store.Get(emaId)).SingleOrDefault();
 
             Assert.Multiple(() => {
                 Assert.That(forwarded.HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.Created));
@@ -551,12 +551,12 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                     Assert.That(signed.IsSuccess,  Is.True, signed.Error?.ToString());
                 }
 
-                var held             = await pool.Get(emaId);
+                var held             = (await pool.Get(emaId)).Single();
 
                 Assert.Multiple(() => {
 
-                    Assert.That(held!.ContractCertificate,  Is.EqualTo(contract.ContractCertificate));
-                    Assert.That(held. Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
+                    Assert.That(held.ContractCertificate,   Is.EqualTo(contract.ContractCertificate));
+                    Assert.That(held.Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
                                 Is.EquivalentTo(roots));
 
                     foreach (var signature in held.Signatures)
@@ -596,7 +596,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
             Assert.That(generated.HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.Created));
 
-            var filed        = await ccpAPI.Store.Get(emaId);
+            var filed        = (await ccpAPI.Store.Get(emaId)).SingleOrDefault();
 
             Assert.That(filed,  Is.Not.Null, "The service filed what it generated.");
 
@@ -774,7 +774,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
             }
 
-            var held = await ccpAPI.Store.Get(emaId);
+            var held = (await ccpAPI.Store.Get(emaId)).SingleOrDefault();
 
             Assert.Multiple(() => {
 
@@ -816,7 +816,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
             });
 
-            Assert.That((await ccpAPI.Store.Get(emaId))!.Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
+            Assert.That((await ccpAPI.Store.Get(emaId)).Single().Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
                         Is.EqualTo(new[] { there }));
 
         }
@@ -842,7 +842,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             foreach (var useless in new[] { new[] { expired }, [ station ], [ station, expired ] })
                 await WithSigners(useless, async (_, mobilityOperator) => {
                     Assert.That((await Generate(mobilityOperator)).HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.InternalServerError));
-                    Assert.That(await ccpAPI.Store.Get(emaId),                      Is.Null);
+                    Assert.That(await ccpAPI.Store.Get(emaId),                      Is.Empty);
                 });
 
             await WithSigners([ station, expired, cpsSigner ], async (_, mobilityOperator) => {
@@ -850,7 +850,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                 Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
             });
 
-            Assert.That((await ccpAPI.Store.Get(emaId))!.Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
+            Assert.That((await ccpAPI.Store.Get(emaId)).Single().Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
                         Is.EqualTo(new[] { pki.V2GRoot.Certificate.SHA256Fingerprint }));
 
         }
@@ -939,7 +939,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
             });
 
-            Assert.That(await ccpAPI.Store.Get(emaId),  Is.Null);
+            Assert.That(await ccpAPI.Store.Get(emaId),  Is.Empty);
 
         }
 
@@ -960,7 +960,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                 Assert.That(status,  Is.EqualTo(HTTPStatusCode.Created), error);
             });
 
-            var held     = await ccpAPI.Store.Get(emaId);
+            var held     = (await ccpAPI.Store.Get(emaId)).SingleOrDefault();
 
             Assert.That(new TestContractDataCodec().TryReadSigner(held!.SignedContractDataXML, out var signer, out _, out var why),  Is.True, why);
             Assert.That(signer,                                 Is.EqualTo(cpsSigner.Certificate));
@@ -1122,7 +1122,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
             });
 
-            Assert.That(await ccpAPI.Store.Get(emaId),  Is.Not.Null);
+            Assert.That(await ccpAPI.Store.Get(emaId),  Is.Not.Empty);
 
         }
 
@@ -1184,13 +1184,13 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                                                                 DateTimeOffset.UtcNow,
                                                                 DateTimeOffset.UtcNow.AddMonths(6));
 
-            var first  = Read((await ccpAPI.Store.Get(emaId))!.SignedContractDataXML);
+            var first  = Read((await ccpAPI.Store.Get(emaId)).Single().SignedContractDataXML);
 
             await operatorWithoutPKI.GenerateSignedContractData(emaId, pcid,
                                                                 DateTimeOffset.UtcNow,
                                                                 DateTimeOffset.UtcNow.AddYears(2));
 
-            var second = Read((await ccpAPI.Store.Get(emaId))!.SignedContractDataXML);
+            var second = Read((await ccpAPI.Store.Get(emaId)).Single().SignedContractDataXML);
 
             var held   = await ccpAPI.Store.GetByVehicle(pcid);
 
@@ -1434,7 +1434,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             Assert.Multiple(async () => {
                 Assert.That(response.HTTPStatusCode,         Is.EqualTo(HTTPStatusCode.BadRequest));
                 Assert.That(response.Error?.FirstMessage,    Does.Contain("secp521r1"));
-                Assert.That(await ccpAPI.Store.Get(emaId),   Is.Null);
+                Assert.That(await ccpAPI.Store.Get(emaId),   Is.Empty);
             });
 
         }

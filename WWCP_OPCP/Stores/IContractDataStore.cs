@@ -29,21 +29,45 @@ namespace cloud.charging.open.protocols.opcp
     /// </summary>
     /// <param name="Contract">The contract as the pool now holds it.</param>
     /// <param name="Replaced">
-    /// Whether the EMAID was there already: with another certificate, or with this one and a
-    /// signature more or less.
+    /// Whether it took the place of another one: of a contract for the same generation of ISO 15118,
+    /// or of itself with a signature more or less. The first contract for the other generation under
+    /// an EMAID replaces nothing.
     /// </param>
     public sealed record ContractDataStored(SignedContractData  Contract,
                                             Boolean             Replaced);
 
 
     /// <summary>
+    /// What happened when a contract was removed.
+    /// </summary>
+    /// <param name="Contract">The contract that is gone.</param>
+    /// <param name="LostDefault">
+    /// Whether its vehicle has no default any more. That is not so while the pool still has the
+    /// contract for the other generation of ISO 15118 under the same EMAID.
+    /// </param>
+    public sealed record ContractDataRemoved(SignedContractData  Contract,
+                                             Boolean             LostDefault);
+
+
+    /// <summary>
     /// Where a Contract Certificate Pool keeps the contracts waiting to be installed.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The generations of ISO 15118 need contract certificates on different curves, so a car that
+    /// speaks both needs two of them. Both can be under one EMAID: there is at most one contract
+    /// for each generation.
+    /// </para>
+    /// <para>
+    /// Which contract is the default of a vehicle is a matter of its EMAID, and is so for both.
+    /// </para>
+    /// </remarks>
     public interface IContractDataStore
     {
 
         /// <summary>
-        /// Store a contract, replacing whatever the same vehicle had under the same EMAID - except
+        /// Store a contract, replacing what the same vehicle had under the same EMAID for the same
+        /// generation of ISO 15118 (see <see cref="SignedContractData.SharesGenerationWith"/>) - except
         /// for what the same contract certificate was signed as for other vehicles, which is kept
         /// (see <see cref="SignedContractData.KeepingSignaturesOf"/>).
         /// </summary>
@@ -57,10 +81,11 @@ namespace cloud.charging.open.protocols.opcp
         Task<ContractDataStored?> Add(SignedContractData ContractData);
 
         /// <summary>
-        /// Return the contract with the given EMAID, or null.
+        /// Return the contracts with the given EMAID: none, one, or one for each generation of
+        /// ISO 15118, that for ISO 15118-2 first.
         /// </summary>
         /// <param name="EMAId">A contract.</param>
-        Task<SignedContractData?> Get(EMA_Id EMAId);
+        Task<IReadOnlyList<SignedContractData>> Get(EMA_Id EMAId);
 
         /// <summary>
         /// Return every contract in the pool.
@@ -74,13 +99,15 @@ namespace cloud.charging.open.protocols.opcp
         Task<IEnumerable<SignedContractData>> GetByVehicle(PCID PCID);
 
         /// <summary>
-        /// Return the contract to install when a vehicle expresses no preference, or null.
+        /// Return the contracts to install when a vehicle expresses no preference: none, one, or one
+        /// for each generation of ISO 15118.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
-        Task<SignedContractData?> GetDefault(PCID PCID);
+        Task<IReadOnlyList<SignedContractData>> GetDefault(PCID PCID);
 
         /// <summary>
-        /// Make one of a vehicle's contracts the one to install by default.
+        /// Make one of a vehicle's contracts the one to install by default, for whatever generation
+        /// of ISO 15118 the vehicle asks in.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
         /// <param name="EMAId">One of its contracts.</param>
@@ -88,16 +115,15 @@ namespace cloud.charging.open.protocols.opcp
         Task<Boolean> SetDefault(PCID PCID, EMA_Id EMAId);
 
         /// <summary>
-        /// Remove the contract with the given EMAID.
+        /// Remove a contract, and leave the one for the other generation of ISO 15118 alone.
         /// </summary>
-        /// <param name="EMAId">A contract.</param>
-        /// <param name="ContractCertificate">
-        /// When given, the contract is only removed while it still has this certificate. Whoever
-        /// looked at a contract first and decided then must not remove the one that has replaced
-        /// it in the meantime.
+        /// <param name="Contract">
+        /// A contract. It is only removed while the pool still has it with this contract certificate:
+        /// whoever looked at a contract first and decided then must not remove the one that has
+        /// replaced it in the meantime.
         /// </param>
-        /// <returns>What was removed, or null when there was nothing.</returns>
-        Task<SignedContractData?> Remove(EMA_Id EMAId, PnCCertificate? ContractCertificate = null);
+        /// <returns>What was removed, or null when it was not there any more.</returns>
+        Task<ContractDataRemoved?> Remove(SignedContractData Contract);
 
         /// <summary>
         /// Remove every contract belonging to the given vehicle.
@@ -124,13 +150,17 @@ namespace cloud.charging.open.protocols.opcp
 
         #region Data
 
-        private readonly ConcurrentDictionary<EMA_Id, SignedContractData> contracts = [];
+        /// <summary>
+        /// The contracts under each EMAID, never none. All of them belong to the same vehicle, and
+        /// all or none of them are its default.
+        /// </summary>
+        private readonly ConcurrentDictionary<EMA_Id, IReadOnlyList<SignedContractData>> contracts = [];
 
         /// <summary>
         /// Held by everything that decides what to write from what is already there: whose an
         /// EMAID is, and which of a vehicle's contracts is its default.
         /// </summary>
-        private readonly Lock                                             writing   = new ();
+        private readonly Lock                                                            writing   = new ();
 
         #endregion
 
@@ -140,7 +170,21 @@ namespace cloud.charging.open.protocols.opcp
         /// How many contracts the pool holds.
         /// </summary>
         public Int32 Count
-            => contracts.Count;
+            => contracts.Values.Sum(held => held.Count);
+
+        #endregion
+
+
+        #region (private) AllContracts
+
+        /// <summary>
+        /// Every contract, by EMAID, and that for ISO 15118-2 first.
+        /// </summary>
+        private IEnumerable<SignedContractData> AllContracts
+
+            => contracts.
+                   OrderBy   (held => held.Key.ToString()).
+                   SelectMany(held => held.Value);
 
         #endregion
 
@@ -148,8 +192,8 @@ namespace cloud.charging.open.protocols.opcp
         #region Add           (ContractData)
 
         /// <summary>
-        /// Store a contract, replacing whatever the same vehicle had under the same EMAID, except
-        /// for the other signatures of the same contract certificate.
+        /// Store a contract, replacing what the same vehicle had under the same EMAID for the same
+        /// generation of ISO 15118, except for the other signatures of the same contract certificate.
         /// </summary>
         /// <param name="ContractData">Signed contract data.</param>
         /// <returns>What was stored, or null when the EMAID already belongs to another vehicle.</returns>
@@ -159,21 +203,28 @@ namespace cloud.charging.open.protocols.opcp
             lock (writing)
             {
 
-                contracts.TryGetValue(ContractData.EMAId, out var previous);
+                var held      = contracts.GetValueOrDefault(ContractData.EMAId, []);
 
-                if (previous is not null && previous.PCID != ContractData.PCID)
+                if (held.Any(contract => contract.PCID != ContractData.PCID))
                     return Task.FromResult<ContractDataStored?>(null);
 
-                // The first contract a vehicle gets is its default. A replacement keeps whatever
-                // the one it replaced was.
-                var isDefault = previous?.IsDefault
-                                    ?? !contracts.Values.Any(contract => contract.PCID == ContractData.PCID);
+                // The first contract a vehicle gets is its default. Whatever comes under the same
+                // EMAID later is what that one was.
+                var isDefault = held.Count > 0
+                                    ? held[0].IsDefault
+                                    : !contracts.Values.Any(others => others[0].PCID == ContractData.PCID);
 
-                var stored    = ContractData.With(IsDefault: isDefault).KeepingSignaturesOf(previous);
+                var itself    = held.FirstOrDefault(contract => IsSameContract(contract, ContractData));
+                var stored    = ContractData.With(IsDefault: isDefault).KeepingSignaturesOf(itself);
 
-                contracts[ContractData.EMAId] = stored;
+                var kept      = held.Where(contract => !IsSameContract(contract, stored) &&
+                                                       !contract.SharesGenerationWith(stored)).
+                                     ToArray();
 
-                return Task.FromResult<ContractDataStored?>(new ContractDataStored(stored, previous is not null));
+                contracts[ContractData.EMAId] = [.. kept.Append(stored).
+                                                         OrderBy(contract => contract.XSDMsgDefNamespace.IsISO15118_2 ? 0 : 1)];
+
+                return Task.FromResult<ContractDataStored?>(new ContractDataStored(stored, kept.Length < held.Count));
 
             }
 
@@ -181,19 +232,30 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
+        #region (private, static) IsSameContract(Contract1, Contract2)
+
+        /// <summary>
+        /// Whether both are about the same contract certificate. That is what makes a contract, and
+        /// its signatures do not. Without a certificate, there is only the generation to go by.
+        /// </summary>
+        private static Boolean IsSameContract(SignedContractData  Contract1,
+                                              SignedContractData  Contract2)
+
+            => Contract1.ContractCertificate == Contract2.ContractCertificate &&
+               (Contract1.ContractCertificate is not null || Contract1.SharesGenerationWith(Contract2));
+
+        #endregion
+
         #region Get           (EMAId)
 
         /// <summary>
-        /// Return the contract with the given EMAID, or null.
+        /// Return the contracts with the given EMAID: none, one, or one for each generation of
+        /// ISO 15118, that for ISO 15118-2 first.
         /// </summary>
         /// <param name="EMAId">A contract.</param>
-        public Task<SignedContractData?> Get(EMA_Id EMAId)
+        public Task<IReadOnlyList<SignedContractData>> Get(EMA_Id EMAId)
 
-            => Task.FromResult(
-                   contracts.TryGetValue(EMAId, out var contract)
-                       ? contract
-                       : null
-               );
+            => Task.FromResult(contracts.GetValueOrDefault(EMAId, []));
 
         #endregion
 
@@ -205,7 +267,7 @@ namespace cloud.charging.open.protocols.opcp
         public Task<IEnumerable<SignedContractData>> GetAll()
 
             => Task.FromResult<IEnumerable<SignedContractData>>(
-                   [.. contracts.Values.OrderBy(contract => contract.EMAId.ToString())]
+                   [.. AllContracts]
                );
 
         #endregion
@@ -219,9 +281,7 @@ namespace cloud.charging.open.protocols.opcp
         public Task<IEnumerable<SignedContractData>> GetByVehicle(PCID PCID)
 
             => Task.FromResult<IEnumerable<SignedContractData>>(
-                   [.. contracts.Values.
-                           Where  (contract => contract.PCID == PCID).
-                           OrderBy(contract => contract.EMAId.ToString())]
+                   [.. AllContracts.Where(contract => contract.PCID == PCID)]
                );
 
         #endregion
@@ -229,13 +289,14 @@ namespace cloud.charging.open.protocols.opcp
         #region GetDefault    (PCID)
 
         /// <summary>
-        /// Return the contract to install when a vehicle expresses no preference, or null.
+        /// Return the contracts to install when a vehicle expresses no preference: none, one, or one
+        /// for each generation of ISO 15118.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
-        public Task<SignedContractData?> GetDefault(PCID PCID)
+        public Task<IReadOnlyList<SignedContractData>> GetDefault(PCID PCID)
 
             => Task.FromResult(
-                   contracts.Values.FirstOrDefault(contract => contract.PCID == PCID && contract.IsDefault)
+                   contracts.Values.FirstOrDefault(held => held[0].PCID == PCID && held[0].IsDefault) ?? []
                );
 
         #endregion
@@ -243,7 +304,8 @@ namespace cloud.charging.open.protocols.opcp
         #region SetDefault    (PCID, EMAId)
 
         /// <summary>
-        /// Make one of a vehicle's contracts the one to install by default.
+        /// Make one of a vehicle's contracts the one to install by default, for whatever generation
+        /// of ISO 15118 the vehicle asks in.
         /// </summary>
         /// <param name="PCID">A vehicle.</param>
         /// <param name="EMAId">One of its contracts.</param>
@@ -253,13 +315,11 @@ namespace cloud.charging.open.protocols.opcp
             lock (writing)
             {
 
-                if (!contracts.TryGetValue(EMAId, out var contract) || contract.PCID != PCID)
+                if (!contracts.TryGetValue(EMAId, out var chosen) || chosen[0].PCID != PCID)
                     return Task.FromResult(false);
 
-                foreach (var other in contracts.Values.Where(other => other.PCID == PCID && other.IsDefault))
-                    contracts[other.EMAId] = other.With(IsDefault: false);
-
-                contracts[EMAId] = contract.With(IsDefault: true);
+                foreach (var (emaId, held) in contracts.Where(entry => entry.Value[0].PCID == PCID).ToArray())
+                    contracts[emaId] = [.. held.Select(contract => contract.With(IsDefault: emaId == EMAId))];
 
                 return Task.FromResult(true);
 
@@ -269,35 +329,34 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region Remove        (EMAId, ContractCertificate = null)
+        #region Remove        (Contract)
 
         /// <summary>
-        /// Remove the contract with the given EMAID.
+        /// Remove a contract, and leave the one for the other generation of ISO 15118 alone.
         /// </summary>
-        /// <param name="EMAId">A contract.</param>
-        /// <param name="ContractCertificate">When given, only while the contract still has this certificate.</param>
+        /// <param name="Contract">A contract, which is only removed while it still has this contract certificate.</param>
         /// <remarks>
         /// Removing the default leaves the vehicle without one. That is the specification's rule,
         /// and the manufacturer is notified rather than the pool quietly promoting another.
         /// </remarks>
-        public Task<SignedContractData?> Remove(EMA_Id           EMAId,
-                                                PnCCertificate?  ContractCertificate   = null)
+        public Task<ContractDataRemoved?> Remove(SignedContractData Contract)
         {
             lock (writing)
             {
 
-                if (ContractCertificate is not null &&
-                    contracts.TryGetValue(EMAId, out var current) &&
-                    current.ContractCertificate != ContractCertificate)
-                {
-                    return Task.FromResult<SignedContractData?>(null);
-                }
+                var held  = contracts.GetValueOrDefault(Contract.EMAId, []);
+                var gone  = held.FirstOrDefault(contract => IsSameContract(contract, Contract));
 
-                return Task.FromResult(
-                           contracts.TryRemove(EMAId, out var contract)
-                               ? contract
-                               : null
-                       );
+                if (gone is null)
+                    return Task.FromResult<ContractDataRemoved?>(null);
+
+                if (held.Count == 1)
+                    contracts.TryRemove(Contract.EMAId, out _);
+                else
+                    contracts[Contract.EMAId] = [.. held.Where(contract => !ReferenceEquals(contract, gone))];
+
+                return Task.FromResult<ContractDataRemoved?>(new ContractDataRemoved(gone, gone.IsDefault && held.Count == 1));
+
             }
         }
 
@@ -316,9 +375,9 @@ namespace cloud.charging.open.protocols.opcp
 
             lock (writing)
             {
-                foreach (var contract in contracts.Values.Where(contract => contract.PCID == PCID).ToArray())
-                    if (contracts.TryRemove(contract.EMAId, out var gone))
-                        removed.Add(gone);
+                foreach (var held in contracts.Values.Where(held => held[0].PCID == PCID).ToArray())
+                    if (contracts.TryRemove(held[0].EMAId, out var gone))
+                        removed.AddRange(gone);
             }
 
             return Task.FromResult<IEnumerable<SignedContractData>>(removed);

@@ -619,7 +619,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                 Assert.That(switched. HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.Forbidden));
                 Assert.That(collected.HTTPStatusCode,  Is.EqualTo(HTTPStatusCode.Forbidden));
 
-                Assert.That((await ccpAPI.Store.GetDefault(pcid))?.EMAId,  Is.EqualTo(emaId),
+                Assert.That((await ccpAPI.Store.GetDefault(pcid)).SingleOrDefault()?.EMAId,  Is.EqualTo(emaId),
                             "The car still charges under what it charged under before.");
 
                 // This request names no car, so a refusal would say that the contract exists.
@@ -682,7 +682,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                     Assert.That(response.Error?.FirstMessage,  Does.Contain("not trusted"));
                 }
 
-                Assert.That(await ccpAPI.Store.Get(emaId),  Is.Null);
+                Assert.That(await ccpAPI.Store.Get(emaId),  Is.Empty);
 
             });
 
@@ -725,7 +725,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                 Assert.That(taken.  HTTPStatusCode,                    Is.EqualTo(HTTPStatusCode.BadRequest));
                 Assert.That(taken.  Error?.FirstMessage,               Does.Contain("already used by other PCID"));
                 Assert.That(renewed.IsSuccess,                         Is.True, "Its own car may have it renewed.");
-                Assert.That((await ccpAPI.Store.Get(emaId))?.PCID,     Is.EqualTo(pcid));
+                Assert.That((await ccpAPI.Store.Get(emaId)).SingleOrDefault()?.PCID,     Is.EqualTo(pcid));
             });
 
         }
@@ -806,7 +806,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                     Assert.That(response.Error?.FirstMessage,  Does.Contain("not a certificate provisioning service"));
                 }
 
-                Assert.That(await ccpAPI.Store.Get(emaId),  Is.Null);
+                Assert.That(await ccpAPI.Store.Get(emaId),  Is.Empty);
 
             });
 
@@ -950,7 +950,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             var again      = AlsoSignedBy(pki.IssueCPSSigningCertificate("The next signer"), contract);
             await Signer().AddSignedContractData(again);
 
-            var held       = await ccpAPI.Store.Get(emaId);
+            var held       = (await ccpAPI.Store.Get(emaId)).SingleOrDefault();
 
             Assert.Multiple(() => {
                 Assert.That(held!.Signatures,                        Has.Exactly(2).Items);
@@ -975,7 +975,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
             await Task.WhenAll(roots.Select(root => Task.Run(() => store.Add(contract.With(CpsV2GRootCertificateFingerprint: root)))));
 
-            Assert.That((await store.Get(emaId))!.Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
+            Assert.That((await store.Get(emaId)).Single().Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
                         Is.EquivalentTo(roots));
 
         }
@@ -1081,6 +1081,351 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
         }
 
         #endregion
+
+        #region Contracts_for_both_generations_are_kept_side_by_side(...)
+
+        /// <summary>
+        /// They need certificates on different curves, so a car that speaks both needs two of them.
+        /// </summary>
+        [Test]
+        public async Task Contracts_for_both_generations_are_kept_side_by_side([Values] Boolean ISO15118_2First)
+        {
+
+            var iso2        = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_2);
+            var iso20       = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_20);
+            var replaced    = new List<Boolean>();
+
+            Task OnStored(SignedContractData Contract, Boolean Replaced)
+            {
+                replaced.Add(Replaced);
+                return Task.CompletedTask;
+            }
+
+            ccpAPI.OnContractStored += OnStored;
+
+            try
+            {
+                await Signer().AddSignedContractData(ISO15118_2First ? iso2  : iso20);
+                await Signer().AddSignedContractData(ISO15118_2First ? iso20 : iso2);
+            }
+            finally
+            {
+                ccpAPI.OnContractStored -= OnStored;
+            }
+
+            static IEnumerable<String?> GenerationsOf(OPCPResponse<IEnumerable<JObject>> Response)
+                => Response.Data!.Select(entry => entry.Value<String>("xsdMsgDefNamespace"));
+
+            var both        = new[] { XSD_MsgDefNamespace.ISO15118_2.ToString(), XSD_MsgDefNamespace.ISO15118_20.ToString() };
+
+            var looked      = await MobilityOperator().LookupContract(emaId);
+            var looked20    = await MobilityOperator().LookupContract(emaId, XSDMsgDefNamespace: XSD_MsgDefNamespace.ISO15118_20);
+            var listed      = await Manufacturer().GetContracts(pcid);
+            var listed2     = await Manufacturer().GetContracts(pcid, XSD_MsgDefNamespace.ISO15118_2);
+
+            Assert.Multiple(() => {
+
+                Assert.That(replaced,                  Is.EqualTo(new[] { false, false }), "Neither is a renewal of the other.");
+
+                Assert.That(GenerationsOf(looked),     Is.EqualTo(both));
+                Assert.That(GenerationsOf(looked20),   Is.EqualTo(both[1..]));
+                Assert.That(GenerationsOf(listed),     Is.EqualTo(both));
+                Assert.That(GenerationsOf(listed2),    Is.EqualTo(both[..1]));
+
+                Assert.That(listed.Data!.Select(entry => entry.Value<Boolean>("defaultContract")),  Is.All.True,
+                            "The default is an EMAID, and it is the first one of this car.");
+
+            });
+
+        }
+
+        #endregion
+
+        #region A_renewal_only_replaces_the_contract_of_its_own_generation()
+
+        [Test]
+        public async Task A_renewal_only_replaces_the_contract_of_its_own_generation()
+        {
+
+            var store    = new InMemoryContractDataStore();
+            var iso2     = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_2);
+            var iso20    = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_20);
+
+            // The other name of the same generation.
+            var renewed  = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_20_2020);
+
+            await store.Add(iso2);
+            await store.Add(iso20);
+
+            var stored   = await store.Add(renewed);
+
+            Assert.Multiple(async () => {
+                Assert.That(stored?.Replaced,  Is.True);
+                Assert.That((await store.Get(emaId)).Select(contract => contract.ContractCertificate),
+                            Is.EqualTo(new[] { iso2.ContractCertificate, renewed.ContractCertificate }));
+                Assert.That(store.Count,       Is.EqualTo(2));
+            });
+
+        }
+
+        #endregion
+
+        #region A_contract_that_serves_both_generations_takes_the_place_of_both()
+
+        /// <summary>
+        /// No certificate of ISO 15118 does, but nothing in OPCP forbids it. There must never be two
+        /// contracts to choose from.
+        /// </summary>
+        [Test]
+        public async Task A_contract_that_serves_both_generations_takes_the_place_of_both()
+        {
+
+            var store    = new InMemoryContractDataStore();
+            var contract = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_2);
+            var other    = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_20);
+
+            await store.Add(contract);
+            await store.Add(other);
+            await store.Add(new SignedContractData(emaId,
+                                                   pcid,
+                                                   contract.SignedContractDataXML,
+                                                   XSD_MsgDefNamespace.ISO15118_20,
+                                                   CpsV2GRootCertificateFingerprint:  contract.CpsV2GRootCertificateFingerprint,
+                                                   ContractCertificate:               contract.ContractCertificate));
+
+            var held     = await store.Get(emaId);
+
+            Assert.Multiple(() => {
+                Assert.That(held,                             Has.Exactly(1).Items);
+                Assert.That(held[0].ContractCertificate,      Is.EqualTo(contract.ContractCertificate));
+                Assert.That(held[0].Signatures,               Has.Exactly(2).Items);
+            });
+
+        }
+
+        #endregion
+
+        #region A_second_car_cannot_have_the_contract_for_the_other_generation()
+
+        [Test]
+        public async Task A_second_car_cannot_have_the_contract_for_the_other_generation()
+        {
+
+            var otherCar  = pki.IssueProvisioningCertificate(PCID.Parse("ECD99999999999999"));
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_2));
+
+            var refused   = await Signer().AddSignedContractData(NewContract(emaId, otherCar, For: XSD_MsgDefNamespace.ISO15118_20));
+
+            Assert.Multiple(async () => {
+                Assert.That(refused.HTTPStatusCode,               Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(await ccpAPI.Store.Get(emaId),        Has.Exactly(1).Items);
+            });
+
+        }
+
+        #endregion
+
+        #region Another_default_is_one_for_both_generations()
+
+        [Test]
+        public async Task Another_default_is_one_for_both_generations()
+        {
+
+            await Signer().AddSignedContractData(NewContract(emaId,  vehicle, For: XSD_MsgDefNamespace.ISO15118_2));
+            await Signer().AddSignedContractData(NewContract(emaId,  vehicle, For: XSD_MsgDefNamespace.ISO15118_20));
+            await Signer().AddSignedContractData(NewContract(emaId2, vehicle, For: XSD_MsgDefNamespace.ISO15118_2));
+            await Signer().AddSignedContractData(NewContract(emaId2, vehicle, For: XSD_MsgDefNamespace.ISO15118_20));
+
+            var before   = await ccpAPI.Store.GetDefault(pcid);
+            var changed  = await Manufacturer().SetDefaultContract(pcid, emaId2);
+            var after    = await ccpAPI.Store.GetDefault(pcid);
+
+            Assert.Multiple(async () => {
+                Assert.That(changed.IsSuccess,                                              Is.True, changed.Error?.ToString());
+                Assert.That(before.Select(contract => contract.EMAId),                      Is.EqualTo(new[] { emaId,  emaId  }));
+                Assert.That(after. Select(contract => contract.EMAId),                      Is.EqualTo(new[] { emaId2, emaId2 }));
+                Assert.That((await ccpAPI.Store.Get(emaId)).Select(contract => contract.IsDefault),  Is.All.False);
+            });
+
+        }
+
+        #endregion
+
+        #region A_manufacturer_that_names_no_generation_gets_ISO_15118_2_first()
+
+        /// <summary>
+        /// That is the default in the specification. A contract for ISO 15118-20 is still better than
+        /// none.
+        /// </summary>
+        [Test]
+        public async Task A_manufacturer_that_names_no_generation_gets_ISO_15118_2_first()
+        {
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_20));
+            var only      = await Manufacturer().ProvideSignedContractData(emaId, pcid);
+
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_2));
+            await Signer().AddSignedContractData(NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_20));
+
+            var unnamed   = await Manufacturer().ProvideSignedContractData(emaId, pcid);
+            var named     = await Manufacturer().ProvideSignedContractData(emaId, pcid, XSDMsgDefNamespace: XSD_MsgDefNamespace.ISO15118_20_2020);
+
+            Assert.Multiple(() => {
+                Assert.That(only.   Data?.XSDMsgDefNamespace,  Is.EqualTo(XSD_MsgDefNamespace.ISO15118_20));
+                Assert.That(unnamed.Data?.XSDMsgDefNamespace,  Is.EqualTo(XSD_MsgDefNamespace.ISO15118_2));
+                Assert.That(named.  Data?.XSDMsgDefNamespace,  Is.EqualTo(XSD_MsgDefNamespace.ISO15118_20), "It has two names.");
+            });
+
+        }
+
+        #endregion
+
+        #region Deleting_an_EMAID_deletes_and_revokes_the_contracts_for_both_generations()
+
+        /// <summary>
+        /// The request names the EMAID and nothing else. The car loses its default once, not twice.
+        /// </summary>
+        [Test]
+        public async Task Deleting_an_EMAID_deletes_and_revokes_the_contracts_for_both_generations()
+        {
+
+            var iso2     = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_2);
+            var iso20    = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_20);
+            var removed  = new List<XSD_MsgDefNamespace>();
+            var lost     = 0;
+
+            Task OnRemoved(SignedContractData Contract)
+            {
+                removed.Add(Contract.XSDMsgDefNamespace);
+                return Task.CompletedTask;
+            }
+
+            Task OnLost(PCID PCID, EMA_Id EMAId)
+            {
+                lost++;
+                return Task.CompletedTask;
+            }
+
+            await Signer().AddSignedContractData(iso2);
+            await Signer().AddSignedContractData(iso20);
+
+            ccpAPI.OnContractRemoved      += OnRemoved;
+            ccpAPI.OnDefaultContractLost  += OnLost;
+
+            try
+            {
+
+                var deleted = await MobilityOperator().DeleteSignedContractData(emaId);
+
+                Assert.Multiple(async () => {
+                    Assert.That(deleted.IsSuccess,                                    Is.True, deleted.Error?.ToString());
+                    Assert.That(await ccpAPI.Store.Get(emaId),                        Is.Empty);
+                    Assert.That(moResponder.IsRevoked(iso2. ContractCertificate!),    Is.True);
+                    Assert.That(moResponder.IsRevoked(iso20.ContractCertificate!),    Is.True);
+                    Assert.That(removed,                                              Is.EqualTo(new[] { XSD_MsgDefNamespace.ISO15118_2, XSD_MsgDefNamespace.ISO15118_20 }));
+                    Assert.That(lost,                                                 Is.EqualTo(1));
+                });
+
+            }
+            finally
+            {
+                ccpAPI.OnContractRemoved      -= OnRemoved;
+                ccpAPI.OnDefaultContractLost  -= OnLost;
+            }
+
+        }
+
+        #endregion
+
+        #region A_contract_that_cannot_be_revoked_does_not_keep_the_other_one()
+
+        [Test]
+        public async Task A_contract_that_cannot_be_revoked_does_not_keep_the_other_one()
+        {
+
+            await using var server  = new DisposableServer(await HTTPServer.StartNew());
+
+            var iso2      = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_2);
+            var iso20     = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_20);
+
+            var pool      = new CCP_HTTPAPI(server.HTTPServer,
+                                            rcpAPI.Store,
+                                            AccessTokenValidator:       tokenIssuer,
+                                            RevokeContractCertificate:  (certificate, _, _) => certificate == iso2.ContractCertificate
+                                                                                                    ? throw new InvalidOperationException("The HSM is on fire.")
+                                                                                                    : Task.FromResult(new ContractRevocationResult(ContractRevocationStatus.Revoked)));
+
+            await pool.Store.Add(iso2);
+            await pool.Store.Add(iso20);
+
+            var deleted   = await new CCP_HTTPClient(URL.Parse($"http://127.0.0.1:{server.HTTPServer.TCPPort}"),
+                                                     TokenFor([ OPCPRole.MO ], null, [ emaId.ProviderId ])).
+                                      DeleteSignedContractData(emaId);
+
+            Assert.Multiple(async () => {
+                Assert.That(deleted.HTTPStatusCode,        Is.EqualTo(HTTPStatusCode.InternalServerError));
+                Assert.That(deleted.Error?.ToString(),     Does.Contain($"{XSD_MsgDefNamespace.ISO15118_2}: The HSM is on fire."));
+                Assert.That((await pool.Store.Get(emaId)).Select(contract => contract.ContractCertificate),
+                            Is.EqualTo(new[] { iso2.ContractCertificate }));
+            });
+
+        }
+
+        #endregion
+
+        #region A_default_is_not_lost_while_there_is_a_contract_for_the_other_generation()
+
+        [Test]
+        public async Task A_default_is_not_lost_while_there_is_a_contract_for_the_other_generation()
+        {
+
+            var iso2     = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_2);
+            var iso20    = NewContract(emaId, vehicle, For: XSD_MsgDefNamespace.ISO15118_20);
+            var lost     = new List<EMA_Id>();
+
+            Task OnLost(PCID PCID, EMA_Id EMAId)
+            {
+                lost.Add(EMAId);
+                return Task.CompletedTask;
+            }
+
+            await Signer().AddSignedContractData(iso2);
+            await Signer().AddSignedContractData(iso20);
+
+            ccpAPI.OnDefaultContractLost += OnLost;
+
+            try
+            {
+
+                moResponder.Revoke(iso2.ContractCertificate!, RevocationReason.CessationOfOperation);
+
+                var first      = await ccpAPI.CleanUp();
+                var remaining  = await ccpAPI.Store.GetDefault(pcid);
+                var lostSoFar  = lost.Count;
+
+                moResponder.Revoke(iso20.ContractCertificate!, RevocationReason.CessationOfOperation);
+
+                var second     = await ccpAPI.CleanUp();
+
+                Assert.Multiple(() => {
+                    Assert.That(first,      Is.EqualTo(1));
+                    Assert.That(remaining.Select(contract => contract.ContractCertificate),  Is.EqualTo(new[] { iso20.ContractCertificate }));
+                    Assert.That(lostSoFar,  Is.Zero);
+                    Assert.That(second,     Is.EqualTo(1));
+                    Assert.That(lost,       Is.EqualTo(new[] { emaId }));
+                });
+
+            }
+            finally
+            {
+                ccpAPI.OnDefaultContractLost -= OnLost;
+            }
+
+        }
+
+        #endregion
+
 
         #region A_root_is_recognized_however_its_name_is_written()
 
@@ -1416,7 +1761,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                 Assert.That(before,                                                 Is.False);
                 Assert.That(deleted.IsSuccess,                                      Is.True, deleted.Error?.ToString());
                 Assert.That(moResponder.IsRevoked(contract.ContractCertificate!),   Is.True);
-                Assert.That(await ccpAPI.Store.Get(emaId),                          Is.Null);
+                Assert.That(await ccpAPI.Store.Get(emaId),                          Is.Empty);
             });
 
         }
@@ -1437,7 +1782,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             Assert.Multiple(async () => {
                 Assert.That(deleted.IsSuccess,                                      Is.True, deleted.Error?.ToString());
                 Assert.That(moResponder.IsRevoked(contract.ContractCertificate!),   Is.False);
-                Assert.That(await ccpAPI.Store.Get(emaId),                          Is.Null);
+                Assert.That(await ccpAPI.Store.Get(emaId),                          Is.Empty);
             });
 
         }
@@ -1459,7 +1804,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             Assert.Multiple(async () => {
                 Assert.That(deleted.IsSuccess,               Is.True, deleted.Error?.ToString());
                 Assert.That(moResponder.RevokedCount,        Is.EqualTo(revokedBefore));
-                Assert.That(await ccpAPI.Store.Get(emaId),   Is.Null);
+                Assert.That(await ccpAPI.Store.Get(emaId),   Is.Empty);
             });
 
         }
@@ -1507,7 +1852,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             var deleted   = await new CCP_HTTPClient(url, TokenFor([ OPCPRole.MO ], null, [ emaId.ProviderId ])).
                                       DeleteSignedContractData(emaId);
 
-            var kept      = await pool.Store.Get(emaId);
+            var kept      = (await pool.Store.Get(emaId)).SingleOrDefault();
 
             var forgotten = await oem.DeleteOEMProvCert(pcid);
 
@@ -1515,7 +1860,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                 Assert.That(deleted.HTTPStatusCode,        Is.EqualTo(HTTPStatusCode.InternalServerError));
                 Assert.That(kept,                          Is.Not.Null);
                 Assert.That(forgotten.IsSuccess,           Is.True, forgotten.Error?.ToString());
-                Assert.That(await pool.Store.Get(emaId),   Is.Null);
+                Assert.That(await pool.Store.Get(emaId),   Is.Empty);
                 Assert.That(failures,                      Is.EqualTo(new[] { (emaId, "The HSM is on fire.") }));
             });
 
@@ -1547,9 +1892,9 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             await store.Add(renewed);
 
             Assert.Multiple(async () => {
-                Assert.That(await store.Remove(emaId, old.    ContractCertificate),  Is.Null);
-                Assert.That(await store.Get   (emaId),                               Is.Not.Null);
-                Assert.That(await store.Remove(emaId, renewed.ContractCertificate),  Is.Not.Null);
+                Assert.That(await store.Remove(old),      Is.Null);
+                Assert.That(await store.Get   (emaId),    Is.Not.Empty);
+                Assert.That(await store.Remove(renewed),  Is.Not.Null);
             });
 
         }
@@ -1652,7 +1997,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
             await Signer().AddSignedContractData(NewContract(emaId, vehicle, OwnPKI: true));
 
             Assert.That(await ccpAPI.CleanUp(),             Is.Zero);
-            Assert.That(await ccpAPI.Store.Get(emaId),      Is.Not.Null);
+            Assert.That(await ccpAPI.Store.Get(emaId),      Is.Not.Empty);
 
         }
 

@@ -104,6 +104,13 @@ namespace cloud.charging.open.protocols.opcp
             => Equals(ISO15118_20) || Equals(ISO15118_20_2020);
 
         /// <summary>
+        /// Whether both are the same generation of ISO 15118, however it is spelled.
+        /// </summary>
+        /// <param name="Other">Another message definition namespace.</param>
+        public readonly  Boolean                           IsSameGenerationAs(XSD_MsgDefNamespace Other)
+            => Equals(Other) || (IsISO15118_20 && Other.IsISO15118_20);
+
+        /// <summary>
         /// All registered message definition namespaces.
         /// </summary>
         public static    IEnumerable<XSD_MsgDefNamespace>  All

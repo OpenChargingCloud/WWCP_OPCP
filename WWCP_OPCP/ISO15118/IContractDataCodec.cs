@@ -67,11 +67,8 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="Namespace">The generation a contract was signed for.</param>
         public Boolean CanRead(XSD_MsgDefNamespace Namespace)
 
-            => !XSDMsgDefNamespace.HasValue                    ||
-                XSDMsgDefNamespace.Value == Namespace          ||
-
-                // One generation under two names.
-               (XSDMsgDefNamespace.Value.IsISO15118_20 && Namespace.IsISO15118_20);
+            => !XSDMsgDefNamespace.HasValue ||
+                XSDMsgDefNamespace.Value.IsSameGenerationAs(Namespace);
 
     }
 
@@ -251,6 +248,17 @@ namespace cloud.charging.open.protocols.opcp
         Boolean TryReadSignedContractData(Byte[]                                 SignedContractData,
                                           [NotNullWhen(true)]  out ContractData? ContractData,
                                           [NotNullWhen(false)] out String?       ErrorResponse);
+
+        /// <summary>
+        /// Which generation of ISO 15118 signed contract data is written in, or null when it does not
+        /// say.
+        ///
+        /// A contract replaces only those of its own generation, so the pool has to be sure that the
+        /// one it is told is the one it was given.
+        /// </summary>
+        /// <param name="SignedContractData">The signed contract data, which was read before.</param>
+        XSD_MsgDefNamespace? GenerationOf(Byte[] SignedContractData)
+            => null;
 
     }
 

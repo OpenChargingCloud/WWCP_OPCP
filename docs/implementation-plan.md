@@ -291,6 +291,9 @@ honor and the **clients** must expose:
 | The answer "no contract" of ISO 15118-2 still needs certificates and keys (`ccp.v1.json`, 404) | one zero byte each, exactly as in the example |
 | ISO 15118-2 wants `DC=OEM` in a provisioning certificate ([V2G2-894]); the one in Hubject's example of a request (`ccp.v1.json`, `signedContractData`) has no domain component | not required: only the roots of manufacturers are looked at, and what a certificate is for follows from those |
 | Lookups may name a V2G root and a generation of ISO 15118 (`ccp.v1.json`), so a contract can have several signatures, but nothing says what filing another one does; `04_contract-certificate-pool.md` only has an update overwrite the certificate | the same contract certificate gains a signature, another one replaces them all; a lookup has one entry for each signature |
+| An update "overwrites the existing Contract Certificate with the same EMAID" (`04_contract-certificate-pool.md:36`), but lookups by EMAID may name a generation of ISO 15118 (`ccp.v1.json`), and the generations need certificates on different curves | at most one contract for each generation under an EMAID; a new one overwrites that of its own generation only |
+| `xsdMsgDefNamespace` of a lookup has ISO 15118-2 as its default (`ccp.v1.json`) | without it, a list has the contracts of both, each saying which it is, and where only one can be returned, that is ISO 15118-2 if there is one |
+| `DELETE /signedContractData/{emaid}` cannot name a generation | the contracts for both go; one that cannot be revoked stays, and does not keep the other |
 | Without a V2G root "the CPS will decide" which one to sign under (`cps.v1.json`, `GenerateSignedContractDataRequest`), and the operator is not told which it was | all of them, since the operator has no way to add another one later |
 | ISO 15118-2 has the certificate validated "including the chain from the same field", but the field holds one certificate | the authorities above it come from the provisioning certificate pool |
 
@@ -772,8 +775,8 @@ The Certificate Provisioning Service, the other half of this phase:
   the store, so that signatures filed at once are all kept. A store of your own has to call it as well.
 * **`lookupContract` and the contracts of a vehicle** honour `xsdMsgDefNamespace` and
   `cpsV2GRootCertificateFingerprint`, which they ignored, and list a contract once for each signature.
-* *Still open:* the two generations of ISO 15118 need certificates on different curves, so a contract for
-  both of them still needs two EMAIDs.
+* The two generations of ISO 15118 need certificates on different curves, so a contract for both of them
+  needed two EMAIDs until phase 15.
 
 **Phase 14 — done: the provisioning service signs under all of its V2G roots.**
 
@@ -793,6 +796,26 @@ The Certificate Provisioning Service, the other half of this phase:
   with their validity.
 * **`contractData/signed` still signs under one root**, because its answer has room for one signature. The
   operator has the certificate, and can call it once for each root.
+
+**Phase 15 — done: contracts for both generations of ISO 15118 under one EMAID.**
+
+* **At most one contract for each generation**, each with its own certificate and signatures. A renewal
+  replaces the one of its own generation. The first one of the other generation replaces nothing, so it is
+  announced as created and not as updated.
+* **The default is an EMAID**, and so are deleting one and belonging to a car: all of that is about both
+  contracts. `OnDefaultContractLost` waits until the last one is gone.
+* **The generation has to be true**, now that it decides what is replaced. `IContractDataCodec.GenerationOf`
+  says what was really signed, and the pool refuses a contract that was filed as something else. The test
+  container is of no generation and accepts both.
+* **Both names of ISO 15118-20 are one generation** everywhere in the pool, including the lookups, which
+  used to find only what was filed under the very same name.
+* **`IContractDataStore` has changed**: `Get` and `GetDefault` return a list, and `Remove` takes the contract
+  and says whether the default went with it. A store of your own has to follow, and to keep the rules
+  above.
+* *Still open:* the provisioning certificate pool has room for one certificate of a vehicle, while a car of
+  both generations has one on each curve. Publishing the second counts as a new key, and takes the
+  contracts of the first with it. Until that changes, our provisioning service can only generate the
+  contract for the generation that was published. The other one has to come from another service.
 
 ## 9. Decisions taken (overridable)
 

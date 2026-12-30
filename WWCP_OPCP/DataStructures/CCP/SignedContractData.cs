@@ -216,12 +216,25 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
+        #region SharesGenerationWith(Other)
+
+        /// <summary>
+        /// Whether both contracts are signed for the same generation of ISO 15118. Of two contracts
+        /// under one EMAID that do, the one filed last takes the place of the other.
+        /// </summary>
+        /// <param name="Other">Another contract.</param>
+        public Boolean SharesGenerationWith(SignedContractData Other)
+
+            => Signatures.Any(ours => Other.Signatures.Any(theirs => ours.XSDMsgDefNamespace.IsSameGenerationAs(theirs.XSDMsgDefNamespace)));
+
+        #endregion
+
         #region KeepingSignaturesOf(Previous)
 
         /// <summary>
         /// This contract, together with what the given one was signed as and this one is not.
         /// </summary>
-        /// <param name="Previous">What the pool has under the same EMAID.</param>
+        /// <param name="Previous">A contract the pool has under the same EMAID.</param>
         /// <remarks>
         /// Only while both are about the same contract certificate. Another certificate is a
         /// renewal, and the signatures of the one before go with it: they would hand a vehicle a

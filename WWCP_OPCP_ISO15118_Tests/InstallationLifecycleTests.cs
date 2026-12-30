@@ -73,8 +73,8 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
         }
 
         [TearDown]
-        public async Task RemoveContract()
-            => await ccpAPI.Store.Remove(emaId);
+        public Task RemoveContract()
+            => TakeOutOfThePool(emaId);
 
 
         private CCP_HTTPClient ChargePointOperator()
@@ -164,6 +164,107 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
 
         #endregion
 
+        #region A_car_of_both_generations_gets_a_contract_in_each_of_them()
+
+        /// <summary>
+        /// One EMAID, one PCID, and two contracts: whichever generation the charging station speaks, the
+        /// car can install one.
+        /// </summary>
+        [Test]
+        public async Task A_car_of_both_generations_gets_a_contract_in_each_of_them()
+        {
+
+            var generated    = await MobilityOperator().GenerateSignedContractData(
+                                         emaId,
+                                         pcid,
+                                         DateTimeOffset.UtcNow,
+                                         DateTimeOffset.UtcNow.AddYears(1),
+                                         MsgDefNamespace
+                                     );
+
+            Assert.That(generated.IsSuccess,  Is.True, generated.Error?.ToString());
+
+            #region The other half of the same car
+
+            var otherPKI     = new PnCTestPKI(isISO15118_20 ? SignatureAlgorithm.secp256r1 : SignatureAlgorithm.secp521r1, "Other");
+            var otherKey     = otherPKI.IssueProvisioningCertificate(pcid);
+            var other        = new TestVehicle(otherKey);
+            var otherRoot    = otherPKI.V2GRoot.Certificate;
+            var otherISO     = isISO15118_20 ? XSD_MsgDefNamespace.ISO15118_2 : XSD_MsgDefNamespace.ISO15118_20;
+
+            await rcpAPI.Store.Add(new RootCertificate(RootCertificateType.OEM, otherPKI.OEMRoot.Certificate));
+            await rcpAPI.Store.Add(new RootCertificate(RootCertificateType.V2G, otherRoot));
+
+            var filed        = await new CCP_HTTPClient(baseURL, TokenFor([ OPCPRole.CPS ])).
+                                         AddSignedContractData(NewContract(emaId, otherKey, For: otherISO, PKI: otherPKI));
+
+            Assert.That(filed.IsSuccess,  Is.True, filed.Error?.ToString());
+
+            #endregion
+
+            var first        = await ChargePointOperator().GetSignedContractData(Request(pki.V2GRoot.Certificate));
+
+            // The provisioning certificate pool has room for one certificate of a vehicle.
+            await pcpAPI.Store.Add(new ProvisioningCertificate(otherKey.Certificate,
+                                                               otherPKI.OEMSubCA1.Certificate,
+                                                               otherPKI.OEMSubCA2.Certificate));
+
+            var second       = await ChargePointOperator().GetSignedContractData(
+                                         isISO15118_20
+                                             ? other.Request_2 (otherRoot)
+                                             : other.Request_20(otherRoot)
+                                     );
+
+            Assert.That(first. Data?.Installed,  Is.True, first. Error?.ToString());
+            Assert.That(second.Data?.Installed,  Is.True, second.Error?.ToString());
+
+            Assert.Multiple(() => {
+
+                Assert.That(EMA_Id.Parse(Install(first.Data!.CertificateInstallationRes)),  Is.EqualTo(emaId));
+
+                Assert.That(EMA_Id.Parse(isISO15118_20
+                                             ? other.Install_2 (second.Data!.CertificateInstallationRes)
+                                             : other.Install_20(second.Data!.CertificateInstallationRes)),  Is.EqualTo(emaId));
+
+            });
+
+        }
+
+        #endregion
+
+        #region A_contract_filed_as_one_of_the_other_generation_is_refused()
+
+        /// <summary>
+        /// It would replace the wrong contract, and be offered to cars that cannot read it.
+        /// </summary>
+        [Test]
+        public async Task A_contract_filed_as_one_of_the_other_generation_is_refused()
+        {
+
+            var contract     = NewContract(emaId, pki.IssueProvisioningCertificate(pcid));
+
+            var refused      = await new CCP_HTTPClient(baseURL, TokenFor([ OPCPRole.CPS ])).
+                                         AddSignedContractData(
+                                             new SignedContractData(
+                                                 emaId,
+                                                 pcid,
+                                                 contract.SignedContractDataXML,
+                                                 isISO15118_20
+                                                     ? XSD_MsgDefNamespace.ISO15118_2
+                                                     : XSD_MsgDefNamespace.ISO15118_20
+                                             )
+                                         );
+
+            Assert.Multiple(async () => {
+                Assert.That(refused.HTTPStatusCode,          Is.EqualTo(HTTPStatusCode.BadRequest));
+                Assert.That(refused.Error?.ToString(),       Does.Contain(MsgDefNamespace.ToString()));
+                Assert.That(await ccpAPI.Store.Get(emaId),   Is.Empty);
+            });
+
+        }
+
+        #endregion
+
         #region A_vehicle_of_a_manufacturer_nobody_admitted_is_refused()
 
         /// <summary>
@@ -245,7 +346,7 @@ namespace cloud.charging.open.protocols.opcp.ISO15118.Tests
                 await server.Stop();
             }
 
-            Assert.That((await ccpAPI.Store.Get(emaId))!.Signatures,  Has.Exactly(2).Items);
+            Assert.That((await ccpAPI.Store.Get(emaId)).Single().Signatures,  Has.Exactly(2).Items);
 
             Assert.That(skipped.Select(signer => (signer.V2GRoot, signer.Reason)),
                         Is.EqualTo(new[] { (otherCurve.V2GRoot.Certificate, SkippedSignerReason.UnsuitableForThisContract) }));

@@ -43,11 +43,16 @@ namespace cloud.charging.open.protocols.opcp
     /// when a vehicle has no contract - which arrives with HTTP 404 and a readable body, not with
     /// nothing.
     /// </param>
-    public sealed record InstalledContract(Byte[]   CertificateInstallationRes,
-                                           EMA_Id?  EMAId                              = null,
-                                           String?  Metadata                           = null,
-                                           String?  CpsV2GRootCertificateFingerprint   = null,
-                                           Boolean  Installed                          = true);
+    /// <param name="XSDMsgDefNamespace">
+    /// The generation of ISO 15118 the response is written in, when the pool says so. A manufacturer
+    /// is told. A charge point operator is not, and knows it from the vehicle.
+    /// </param>
+    public sealed record InstalledContract(Byte[]                CertificateInstallationRes,
+                                           EMA_Id?               EMAId                              = null,
+                                           String?               Metadata                           = null,
+                                           String?               CpsV2GRootCertificateFingerprint   = null,
+                                           Boolean               Installed                          = true,
+                                           XSD_MsgDefNamespace?  XSDMsgDefNamespace                 = null);
 
 
     /// <summary>
@@ -297,7 +302,10 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="EMAId">The contract.</param>
         /// <param name="PCID">The vehicle.</param>
         /// <param name="SessionId">An optional ISO 15118 session identification to embed, in hexadecimal.</param>
-        /// <param name="XSDMsgDefNamespace">An optional ISO 15118 generation the response has to be for.</param>
+        /// <param name="XSDMsgDefNamespace">
+        /// The ISO 15118 generation the response has to be for. Without it the pool prefers
+        /// ISO 15118-2, and the result says which one it is.
+        /// </param>
         /// <param name="CpsV2GRootCertificateFingerprint">An optional V2G root the contract has to be signed under.</param>
         /// <param name="EventTrackingId">An optional event tracking identification.</param>
         /// <param name="CancellationToken">An optional token to cancel this request.</param>
@@ -493,7 +501,8 @@ namespace cloud.charging.open.protocols.opcp
                                 messageDef?.Value<String>("metaData"),
                                 messageDef?.Value<String>("cpsV2GRootCertificateFingerprint")
                                     ?? JSON.Value<String>("cpsV2GRootCertificateFingerprint"),
-                                Successful
+                                Successful,
+                                XSD_MsgDefNamespace.TryParse(JSON.Value<String>("xsdMsgDefNamespace") ?? "")
                             );
 
                 return true;

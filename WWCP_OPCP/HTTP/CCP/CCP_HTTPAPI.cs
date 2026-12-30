@@ -144,7 +144,8 @@ namespace cloud.charging.open.protocols.opcp
         #region Events
 
         /// <summary>
-        /// A vehicle lost the contract it charges under by default, and no other was promoted.
+        /// A vehicle lost the contract it charges under by default, and no other was promoted. A
+        /// contract for the other generation of ISO 15118 under the same EMAID goes on being the default.
         ///
         /// The specification is deliberate about this: deleting the default does not pick a new
         /// one, because the pool choosing which contract a car charges under is not the pool's
@@ -153,8 +154,9 @@ namespace cloud.charging.open.protocols.opcp
         public event Func<PCID, EMA_Id, Task>?  OnDefaultContractLost;
 
         /// <summary>
-        /// A contract was filed, and whether its EMAID was there already. That is so for a renewed
-        /// contract, and for one that has been signed under another V2G root as well.
+        /// A contract was filed, and whether it took the place of another one. That is so for a renewed
+        /// contract, and for one that has been signed under another V2G root as well, but not for the
+        /// first one of the other generation of ISO 15118 under its EMAID.
         ///
         /// The webhook service listens for this: a vehicle manufacturer's backend acts on a
         /// contract appearing for one of its cars.
@@ -321,7 +323,7 @@ namespace cloud.charging.open.protocols.opcp
                     continue;
 
                 // Only what was looked at: the contract may have been renewed since.
-                var removed = await Store.Remove(contract.EMAId, contract.ContractCertificate);
+                var removed = await Store.Remove(contract);
 
                 if (removed is null)
                     continue;
@@ -366,18 +368,18 @@ namespace cloud.charging.open.protocols.opcp
         #region (private) Announce(Removed)
 
         /// <summary>
-        /// Say that a contract is gone - and that its vehicle has no default any more, when it was
-        /// the default.
+        /// Say that a contract is gone - and that its vehicle has no default any more, when that is
+        /// so.
         /// </summary>
-        private async Task Announce(SignedContractData Removed)
+        private async Task Announce(ContractDataRemoved Removed)
         {
 
             if (OnContractRemoved is not null)
-                await OnContractRemoved.Invoke(Removed);
+                await OnContractRemoved.Invoke(Removed.Contract);
 
             // Deleting the default leaves the vehicle without one, on purpose.
-            if (Removed.IsDefault && OnDefaultContractLost is not null)
-                await OnDefaultContractLost.Invoke(Removed.PCID, Removed.EMAId);
+            if (Removed.LostDefault && OnDefaultContractLost is not null)
+                await OnDefaultContractLost.Invoke(Removed.Contract.PCID, Removed.Contract.EMAId);
 
         }
 
@@ -603,6 +605,15 @@ namespace cloud.charging.open.protocols.opcp
                                       HTTPStatusCode.BadRequest,
                                       $"The given EMAID '{contractData.EMAId}' is not the contract that was signed!");
 
+                    // It decides which contract this one replaces.
+                    if (Codec.GenerationOf(contractData.SignedContractDataXML) is XSD_MsgDefNamespace generation &&
+                        !generation.IsSameGenerationAs(contractData.XSDMsgDefNamespace))
+                    {
+                        return Refuse(request,
+                                      HTTPStatusCode.BadRequest,
+                                      $"The signed contract data is not '{contractData.XSDMsgDefNamespace}', but '{generation}'!");
+                    }
+
                     if (inner.ContractCertificate.NotAfter < DateTimeOffset.UtcNow)
                         return Refuse(request,
                                       HTTPStatusCode.BadRequest,
@@ -681,35 +692,55 @@ namespace cloud.charging.open.protocols.opcp
                     if (!TryAuthorizeFor(request, tokenInfo, emaId, out response))
                         return response;
 
-                    var contract = await Store.Get(emaId);
+                    var contracts       = await Store.Get(emaId);
 
-                    if (contract is null)
+                    if (contracts.Count == 0)
                         return Refuse(request,
                                       HTTPStatusCode.NotFound,
                                       "The contract for the given EMAID not found.");
 
-                    // Revoked first and deleted afterwards. The other way round, a revocation that
-                    // fails would leave a good certificate nobody remembers.
-                    if (!ReadBooleanHeader(request, CCP_HTTPClient.SkipRevocationHeader, false))
+                    var skipRevocation  = ReadBooleanHeader(request, CCP_HTTPClient.SkipRevocationHeader, false);
+                    var failures        = new List<String>();
+                    var changed         = false;
+
+                    // The request can only name the EMAID, so the contracts for both generations of
+                    // ISO 15118 go. Each on its own: that one of them has to stay is no reason to
+                    // keep the other, whose certificate may be revoked by now.
+                    foreach (var contract in contracts)
                     {
 
-                        var failure = await Revoke(contract, request.CancellationToken);
+                        // Revoked first and deleted afterwards. The other way round, a revocation that
+                        // fails would leave a good certificate nobody remembers.
+                        var failure = skipRevocation
+                                          ? null
+                                          : await Revoke(contract, request.CancellationToken);
 
                         if (failure is not null)
-                            return Refuse(request,
-                                          HTTPStatusCode.InternalServerError,
-                                          $"The contract certificate could not be revoked, so the contract was not deleted: {failure}");
+                        {
+                            failures.Add(contracts.Count > 1
+                                             ? $"{contract.XSDMsgDefNamespace}: {failure}"
+                                             : failure);
+                            continue;
+                        }
+
+                        var removed = await Store.Remove(contract);
+
+                        if (removed is null)
+                            changed = true;
+                        else
+                            await Announce(removed);
 
                     }
 
-                    var removed = await Store.Remove(emaId, contract.ContractCertificate);
+                    if (failures.Count > 0)
+                        return Refuse(request,
+                                      HTTPStatusCode.InternalServerError,
+                                      $"The contract certificate could not be revoked, so the contract was not deleted: {String.Join("; ", failures)}");
 
-                    if (removed is null)
+                    if (changed)
                         return Refuse(request,
                                       HTTPStatusCode.Conflict,
                                       "The contract was changed while it was being deleted.");
-
-                    await Announce(removed);
 
                     return Respond(request, HTTPStatusCode.OK);
 
@@ -743,8 +774,6 @@ namespace cloud.charging.open.protocols.opcp
                     if (!TryAuthorizeFor(request, tokenInfo, pcid, out response))
                         return response;
 
-                    var contract = await Store.Get(emaId);
-
                     #region What the manufacturer wants it to look like
 
                     if (!TryParseSessionId(request.QueryString.GetString("sessionID"), out var sessionId))
@@ -758,9 +787,12 @@ namespace cloud.charging.open.protocols.opcp
                     #endregion
 
                     // Signed in no way the manufacturer can use for this car is as good as not there.
-                    contract = contract?.PCID == pcid
-                                   ? contract.SignedAs(isWanted).FirstOrDefault()
-                                   : null;
+                    // Whoever does not say which generation of ISO 15118 it is about gets ISO 15118-2
+                    // if there is a choice, which is the default in the specification.
+                    var contract = (await Store.Get(emaId)).
+                                       Where         (held => held.PCID == pcid).
+                                       SelectMany    (held => held.SignedAs(isWanted)).
+                                       FirstOrDefault();
 
                     if (contract is null)
                         return Refuse(request,
@@ -865,16 +897,12 @@ namespace cloud.charging.open.protocols.opcp
                     if (!TryReadWantedSignature(request, out var isWanted, out response))
                         return response;
 
-                    var contract = await Store.Get(emaId);
-
                     // Somebody else's car is answered as not found: the request names no vehicle,
                     // and a refusal would confirm that the contract exists.
-                    if (contract is null || (!isOwnContract && !tokenInfo.MayActFor(contract.PCID)))
-                        return Refuse(request,
-                                      HTTPStatusCode.NotFound,
-                                      "The contract for the given EMAID not found.");
-
-                    var signed   = contract.SignedAs(isWanted).ToArray();
+                    var signed   = (await Store.Get(emaId)).
+                                       Where     (contract => isOwnContract || tokenInfo.MayActFor(contract.PCID)).
+                                       SelectMany(contract => contract.SignedAs(isWanted)).
+                                       ToArray();
 
                     if (signed.Length == 0)
                         return Refuse(request,
@@ -1086,7 +1114,7 @@ namespace cloud.charging.open.protocols.opcp
                 return false;
             }
 
-            IsWanted = signature => (!wantedNamespace.HasValue  || signature.XSDMsgDefNamespace == wantedNamespace.Value) &&
+            IsWanted = signature => (!wantedNamespace.HasValue  || signature.XSDMsgDefNamespace.IsSameGenerationAs(wantedNamespace.Value)) &&
                                     (wantedRoot.IsNullOrEmpty() || signature.IsUnder(wantedRoot));
 
             return true;

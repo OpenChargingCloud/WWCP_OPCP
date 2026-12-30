@@ -66,7 +66,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                 Assert.That(nothing,                          Is.Zero);
                 Assert.That(expired,                          Is.EqualTo(1));
                 Assert.That(await pcpAPI.Store.GetAll(),      Is.EqualTo(new[] { pcid2 }));
-                Assert.That(await ccpAPI.Store.Get(emaId),    Is.Null);
+                Assert.That(await ccpAPI.Store.Get(emaId),    Is.Empty);
             });
 
             oemResponder.Revoke(staying.Certificate, RevocationReason.KeyCompromise);

@@ -39,7 +39,7 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="Other">Another signature of the same contract.</param>
         public Boolean IsForTheSameVehiclesAs(ContractSignature Other)
 
-            => XSDMsgDefNamespace == Other.XSDMsgDefNamespace &&
+            => XSDMsgDefNamespace.IsSameGenerationAs(Other.XSDMsgDefNamespace) &&
                IsUnder(Other.CpsV2GRootCertificateFingerprint);
 
         /// <summary>

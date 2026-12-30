@@ -205,6 +205,23 @@ namespace cloud.charging.open.protocols.opcp.ISO15118
 
         #endregion
 
+        #region GenerationOf(SignedContractData)
+
+        /// <summary>
+        /// Which generation of ISO 15118 signed contract data is written in, or null when it cannot
+        /// be read.
+        /// </summary>
+        /// <param name="SignedContractData">The signed contract data, in XML.</param>
+        public XSD_MsgDefNamespace? GenerationOf(Byte[] SignedContractData)
+
+            => !TryRead(SignedContractData, out var message, out _)
+                   ? null
+                   : message.IsISO15118_20
+                         ? XSD_MsgDefNamespace.ISO15118_20
+                         : XSD_MsgDefNamespace.ISO15118_2;
+
+        #endregion
+
         #region TryEncodeInstallationResponse(SignedContractData, out Response, out ErrorResponse, SessionId = null)
 
         /// <summary>
@@ -267,11 +284,12 @@ namespace cloud.charging.open.protocols.opcp.ISO15118
             try
             {
 
-                var root = SignedXML.Parse(SignedContractData);
+                var root           = SignedXML.Parse(SignedContractData);
+                var isISO15118_20  = root.Name == ISO15118_20Messages.RootElement;
 
-                Message  = root.Name == ISO15118_20Messages.RootElement
-                               ? ISO15118_20Messages.Read(root)
-                               : ISO15118_2Messages. Read(root);
+                Message            = (isISO15118_20
+                                          ? ISO15118_20Messages.Read(root)
+                                          : ISO15118_2Messages. Read(root)) with { IsISO15118_20 = isISO15118_20 };
 
                 return true;
 
@@ -299,6 +317,14 @@ namespace cloud.charging.open.protocols.opcp.ISO15118
     internal sealed record SignedContractMessage(ContractData                 ContractData,
                                                  PnCCertificate               Signer,
                                                  IEnumerable<PnCCertificate>  SignerSubCAs,
-                                                 Func<Byte[]?, Byte[]>        ToEXI);
+                                                 Func<Byte[]?, Byte[]>        ToEXI)
+    {
+
+        /// <summary>
+        /// Whether this is a message of ISO 15118-20, and not of ISO 15118-2.
+        /// </summary>
+        public Boolean IsISO15118_20 { get; init; }
+
+    }
 
 }

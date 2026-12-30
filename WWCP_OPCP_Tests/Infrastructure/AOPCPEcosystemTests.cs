@@ -300,7 +300,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
             }
 
             foreach (var emaId in contractsIssued)
-                await ccpAPI.Store.Remove(emaId);
+                await TakeOutOfThePool(emaId);
 
             contractsIssued.Clear();
 
@@ -311,6 +311,15 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
         }
 
         private readonly List<EMA_Id> contractsIssued = [];
+
+        /// <summary>
+        /// Remove whatever the pool has under an EMAID, without anybody hearing of it.
+        /// </summary>
+        protected async Task TakeOutOfThePool(EMA_Id EMAId)
+        {
+            foreach (var contract in await ccpAPI.Store.Get(EMAId))
+                await ccpAPI.Store.Remove(contract);
+        }
 
         #endregion
 
@@ -324,14 +333,21 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
         /// <param name="EMAId">The contract.</param>
         /// <param name="Vehicle">The vehicle's own certificate and key.</param>
         /// <param name="OwnPKI">Whether the operator brings its own PKI.</param>
+        /// <param name="LifeTime">How long the contract is good for.</param>
+        /// <param name="For">The generation of ISO 15118 it is for, or that of this ecosystem.</param>
+        /// <param name="PKI">Whose certificates to use, or those of this ecosystem.</param>
         /// <param name="LifeTime">How long the contract certificate is valid.</param>
-        protected SignedContractData NewContract(EMA_Id             EMAId,
-                                                 IssuedCertificate  Vehicle,
-                                                 Boolean            OwnPKI     = false,
-                                                 TimeSpan?          LifeTime   = null)
+        protected SignedContractData NewContract(EMA_Id                EMAId,
+                                                 IssuedCertificate     Vehicle,
+                                                 Boolean               OwnPKI     = false,
+                                                 TimeSpan?             LifeTime   = null,
+                                                 XSD_MsgDefNamespace?  For        = null,
+                                                 PnCTestPKI?           PKI        = null)
         {
 
-            var contract  = pki.IssueContractCertificate(EMAId, OwnPKI, LifeTime);
+            var contract  = (PKI ?? pki).IssueContractCertificate(EMAId, OwnPKI, LifeTime);
+
+            var signer    = PKI?.IssueCPSSigningCertificate() ?? cpsSigner;
 
             var wrapped   = ContractKeyCrypto.Wrap(contract.PrivateKey,
                                                    contract.Certificate,
@@ -357,14 +373,14 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
                                     data,
                                     EMAId,
                                     pcid,
-                                    cpsSigner.Certificate,
-                                    cpsSigner.PrivateKey,
-                                    cpsSigner.SubCAs,
-                                    MsgDefNamespace
+                                    signer.Certificate,
+                                    signer.PrivateKey,
+                                    signer.SubCAs,
+                                    For ?? MsgDefNamespace
                                 ),
-                                MsgDefNamespace,
+                                For ?? MsgDefNamespace,
                                 ContractCertificate:               contract.Certificate,
-                                CpsV2GRootCertificateFingerprint:  pki.V2GRoot.Certificate.SHA256Fingerprint
+                                CpsV2GRootCertificateFingerprint:  (PKI ?? pki).V2GRoot.Certificate.SHA256Fingerprint
                             );
 
             contractsIssued.Add(EMAId);
