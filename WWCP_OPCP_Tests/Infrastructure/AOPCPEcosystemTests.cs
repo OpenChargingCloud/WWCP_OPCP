@@ -66,6 +66,10 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
         /// <summary>Answers for the contract certificates the V2G PKI's mobility operator CA signed.</summary>
         protected OCSPResponder    moResponder   = null!;
 
+        /// <summary>The responders for what the provisioning service signs with: for its certificate, for
+        /// the authority that issued that, and for the one above.</summary>
+        protected OCSPResponder[]  cpsResponders = [];
+
         /// <summary>Where each issuing authority's responder answers, by that authority's fingerprint.</summary>
         private readonly Dictionary<String, URL> responderURLs = [];
 
@@ -153,6 +157,10 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
             // brings along is not, and nothing here can revoke what that one issued.
             moResponder     = MountResponder("mo-sub2",  pki.V2GMOSubCA2);
 
+            cpsResponders   = [ MountResponder("cps-sub2", pki.CPSSubCA2),
+                                MountResponder("cps-sub1", pki.CPSSubCA1),
+                                MountResponder("v2g-root", pki.V2GRoot) ];
+
             ocspURL         = responderURLs[pki.OEMSubCA2.Certificate.SHA256Fingerprint];
 
             pcpAPI          = new PCP_HTTPAPI(
@@ -188,6 +196,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
                                   Vehicles:                   pcpAPI.Store,
                                   ContractCertificateIssuer:  CPS_HTTPAPI.IssuedBy(pki.V2GMOSubCA2),
                                   RootCertificates:           rcpAPI.Store,
+                                  RevocationCheck:            CheckRevocation,
                                   Codec:                      Codec,
                                   AccessTokenValidator:       tokenIssuer
                               );
@@ -248,9 +257,9 @@ namespace cloud.charging.open.protocols.opcp.Tests.Infrastructure
         /// <summary>
         /// Ask the responder of the authority that issued the certificate.
         /// </summary>
-        private Task<OCSPResult> CheckRevocation(PnCCertificate     Certificate,
-                                                 PnCCertificate     Issuer,
-                                                 CancellationToken  CancellationToken)
+        protected Task<OCSPResult> CheckRevocation(PnCCertificate     Certificate,
+                                                   PnCCertificate     Issuer,
+                                                   CancellationToken  CancellationToken)
 
             => responderURLs.TryGetValue(Issuer.SHA256Fingerprint, out var url)
 

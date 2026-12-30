@@ -842,6 +842,17 @@ The Certificate Provisioning Service, the other half of this phase:
   is wrong with them. One of the same generation that cannot sign still is.
 * **`cps/signer` says which generation a certificate is for**, by its key. It always said ISO 15118-2.
 
+**Phase 17 — done: the provisioning service looks at what is above its signing certificates.**
+
+* **Every certificate up to the V2G root has to be valid**, not only the one it signs with. A vehicle looks
+  at all of them, and so does the contract pool. An authority that has expired is a 500 for the operator
+  when there is no other certificate to sign with, and `OnSignerSkipped` names it.
+* **With a `RevocationCheck` it asks whether one of them has been revoked**, the signing certificate
+  included and the root not: for all of them at once, and for two seconds at most.
+* **When nobody can tell, it signs nevertheless**, and `OnSignerUnchecked` says so. That is not the rule of
+  phase 4, where a pool decides on the certificates of others. These are its own, and a responder that is
+  down must not keep every operator from getting a contract.
+
 ## 9. Decisions taken (overridable)
 
 1. **Namespace `cloud.charging.open.protocols.opcp`** (lowercase protocol segment, PascalCase sub-namespaces) without version suffix (single major version; split later if v2 breaks).

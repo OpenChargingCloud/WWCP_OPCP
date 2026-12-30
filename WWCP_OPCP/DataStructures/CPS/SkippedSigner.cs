@@ -31,14 +31,20 @@ namespace cloud.charging.open.protocols.opcp
     {
 
         /// <summary>
-        /// The certificate is no longer valid. It has to be replaced.
+        /// The certificate is no longer valid, or that of an authority above it is not. It has to be
+        /// replaced.
         /// </summary>
         Expired,
 
         /// <summary>
-        /// The certificate is not valid yet.
+        /// The certificate is not valid yet, or that of an authority above it is not.
         /// </summary>
         NotYetValid,
+
+        /// <summary>
+        /// The certificate has been revoked, or that of an authority above it has been.
+        /// </summary>
+        Revoked,
 
         /// <summary>
         /// The certificate is not that of a certificate provisioning service (DC=CPS).
@@ -73,5 +79,21 @@ namespace cloud.charging.open.protocols.opcp
                                        EMA_Id               EMAId,
                                        SkippedSignerReason  Reason,
                                        String               Description);
+
+
+    /// <summary>
+    /// A signing certificate that a contract was signed with, although nobody could tell whether it or
+    /// an authority above it has been revoked.
+    /// </summary>
+    /// <param name="Certificate">The signing certificate.</param>
+    /// <param name="V2GRoot">The V2G root it anchors to.</param>
+    /// <param name="EMAId">The contract.</param>
+    /// <param name="Unchecked">The certificate nobody knows about: the signing one, or that of an authority above it.</param>
+    /// <param name="Description">Why nobody could tell, for people to read.</param>
+    public sealed record UncheckedSigner(PnCCertificate  Certificate,
+                                         PnCCertificate  V2GRoot,
+                                         EMA_Id          EMAId,
+                                         PnCCertificate  Unchecked,
+                                         String          Description);
 
 }

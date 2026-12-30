@@ -1066,7 +1066,7 @@ namespace cloud.charging.open.protocols.opcp
                 var statuses     = await Task.WhenAll(
                                              result.Path.Zip(
                                                  result.Path.Skip(1),
-                                                 (certificate, issuer) => AskForRevocation(certificate, issuer, CancellationToken)
+                                                 (certificate, issuer) => RevocationCheck.AskWithin(certificate, issuer, MaximumRevocationCheckTime, CancellationToken)
                                              )
                                          );
 
@@ -1086,26 +1086,6 @@ namespace cloud.charging.open.protocols.opcp
             }
 
             return (true, null);
-
-        }
-
-        /// <summary>
-        /// Ask whether a certificate has been revoked, but not for longer than a vehicle can wait.
-        /// </summary>
-        private async Task<OCSPResult> AskForRevocation(PnCCertificate     Certificate,
-                                                        PnCCertificate     Issuer,
-                                                        CancellationToken  CancellationToken)
-        {
-
-            try
-            {
-                return await RevocationCheck!(Certificate, Issuer, CancellationToken).
-                                 WaitAsync(MaximumRevocationCheckTime, CancellationToken);
-            }
-            catch (Exception e) when (!CancellationToken.IsCancellationRequested)
-            {
-                return OCSPResult.Unknown(e.Message);
-            }
 
         }
 

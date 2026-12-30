@@ -134,12 +134,14 @@ each, with the same contract certificate, and every car gets the signature it ca
 certificate is a renewal and replaces all of them. A provisioning service that issues the contract
 certificate itself signs it under all of its V2G roots at once, unless the operator names one. Listen to
 its `OnSignerSkipped` to learn when one of its signing certificates was of no use, because it has expired
-for example: the operator is only told when there is no other to sign with.
+for example: the operator is only told when there is no other to sign with. The authorities above a
+signing certificate have to be valid as well.
 
 If you also run the authority
 that issues contract certificates, tell the pool how to revoke them, or a deleted contract stays good:
 `RevokeContractCertificate: CCP_HTTPAPI.RevokedAt(responder)`. Pools only notice revoked certificates
-if they are given a `RevocationCheck`. The webhook service delivers over HTTPS and to addresses on the internet only;
+if they are given a `RevocationCheck`, and so does the provisioning service with those it signs with.
+The webhook service delivers over HTTPS and to addresses on the internet only;
 for partners on your own machine, give it a `WebhookDeliveryService(AllowInsecureTargets: true)`.
 
 An `OPCPClientLogger` can be attached to any client. It elides bearer tokens, signing secrets and

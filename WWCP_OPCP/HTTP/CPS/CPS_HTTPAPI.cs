@@ -68,6 +68,12 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         public static readonly HTTPPath DefaultSignerDiscoveryPath  = HTTPPath.Parse("/cps/");
 
+        /// <summary>
+        /// How long this service waits for word on whether one of its signing certificates, or an
+        /// authority above it, has been revoked.
+        /// </summary>
+        public static readonly TimeSpan MaximumRevocationCheckTime  = TimeSpan.FromSeconds(2);
+
         #endregion
 
         #region Properties
@@ -119,6 +125,12 @@ namespace cloud.charging.open.protocols.opcp
         public IRootCertificateStore?           RootCertificates             { get; }
 
         /// <summary>
+        /// How to find out that a signing certificate of this service, or an authority above it, has
+        /// been revoked. Without it, nobody asks.
+        /// </summary>
+        public RevocationCheckDelegate?         RevocationCheck              { get; }
+
+        /// <summary>
         /// The second, un-prefixed mount that serves the signer discovery.
         /// </summary>
         public CpsSignerDiscovery_HTTPAPI       SignerDiscovery              { get; }
@@ -148,6 +160,14 @@ namespace cloud.charging.open.protocols.opcp
         /// </summary>
         public event Func<SkippedSigner, Task>?                OnSignerSkipped;
 
+        /// <summary>
+        /// A contract is about to be signed with a certificate, although nobody could tell whether it or
+        /// an authority above it has been revoked. When a responder is down, this service goes on: its
+        /// certificates are its own, and no operator could get a contract otherwise. When this is
+        /// raised all the time, the revocation check does not work.
+        /// </summary>
+        public event Func<UncheckedSigner, Task>?              OnSignerUnchecked;
+
         #endregion
 
         #region Constructor(s)
@@ -162,6 +182,7 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="Vehicles">Where the vehicles are.</param>
         /// <param name="ContractCertificateIssuer">How to issue a contract certificate.</param>
         /// <param name="RootCertificates">An optional source of trust anchors.</param>
+        /// <param name="RevocationCheck">How to find out that a signing certificate, or an authority above it, has been revoked.</param>
         /// <param name="AccessTokenValidator">An optional validator of access tokens.</param>
         /// <param name="RootPath">An optional path prefix.</param>
         /// <param name="SignerDiscoveryPath">An optional path for the un-prefixed signer discovery.</param>
@@ -172,6 +193,7 @@ namespace cloud.charging.open.protocols.opcp
                            IProvisioningCertificateStore?      Vehicles                    = null,
                            ContractCertificateIssuerDelegate?  ContractCertificateIssuer   = null,
                            IRootCertificateStore?              RootCertificates            = null,
+                           RevocationCheckDelegate?            RevocationCheck             = null,
                            IAccessTokenValidator?              AccessTokenValidator        = null,
                            HTTPPath?                           RootPath                    = null,
                            HTTPPath?                           SignerDiscoveryPath         = null)
@@ -189,6 +211,7 @@ namespace cloud.charging.open.protocols.opcp
             this.Vehicles                   = Vehicles;
             this.ContractCertificateIssuer  = ContractCertificateIssuer;
             this.RootCertificates           = RootCertificates;
+            this.RevocationCheck            = RevocationCheck;
 
             RegisterURLTemplates();
 
@@ -802,7 +825,7 @@ namespace cloud.charging.open.protocols.opcp
             // Only now: when no signer will do, it is the request that does not fit, and whoever
             // sent it has just been told.
             foreach (var skipped in unsuitable)
-                await ReportSkippedSigner(skipped);
+                await Report(OnSignerSkipped, skipped, nameof(OnSignerSkipped));
 
             #endregion
 
@@ -825,28 +848,65 @@ namespace cloud.charging.open.protocols.opcp
         #endregion
 
 
-        #region (private, static) ProblemWith(Certificate, Timestamp)
+        #region (private) Check(Signer, Timestamp, CancellationToken)
 
         /// <summary>
         /// Why neither a pool nor a vehicle would accept what is signed with the given certificate,
-        /// or null when they would.
+        /// or null when they would, and which certificates nobody could tell about.
         /// </summary>
-        private static (SkippedSignerReason Reason, String Description)? ProblemWith(PnCCertificate  Certificate,
-                                                                                     DateTimeOffset  Timestamp)
+        /// <remarks>
+        /// All certificates up to the V2G root have to be valid now, which is what a vehicle looks at.
+        /// Whether they have been revoked is asked for all of them at once, except for the root: there
+        /// is nobody above it who could have done that.
+        /// </remarks>
+        private async Task<((SkippedSignerReason Reason, String Description)? Problem, (PnCCertificate Certificate, String Why)[] Unchecked)>
+            Check(IssuedCertificate  Signer,
+                  DateTimeOffset     Timestamp,
+                  CancellationToken  CancellationToken)
+        {
 
-            => !PnCChainValidator.MaySignContractData(Certificate)
-                   ? (SkippedSignerReason.NotAProvisioningService,
-                      $"The signing certificate '{Certificate.CommonName}' is not that of a certificate provisioning service!")
+            var path = Signer.Chain.ToArray();
 
-             : Certificate.NotAfter  < Timestamp
-                   ? (SkippedSignerReason.Expired,
-                      $"The signing certificate '{Certificate.CommonName}' expired at {Certificate.NotAfter:u}!")
+            String Name(PnCCertificate Certificate)
+                => Certificate == Signer.Certificate
+                       ? $"The signing certificate '{Certificate.CommonName}'"
+                       : $"The certification authority '{Certificate.CommonName}' above the signing certificate '{Signer.Certificate.CommonName}'";
 
-             : Certificate.NotBefore > Timestamp
-                   ? (SkippedSignerReason.NotYetValid,
-                      $"The signing certificate '{Certificate.CommonName}' is not valid before {Certificate.NotBefore:u}!")
+            if (!PnCChainValidator.MaySignContractData(Signer.Certificate))
+                return ((SkippedSignerReason.NotAProvisioningService,
+                         $"{Name(Signer.Certificate)} is not that of a certificate provisioning service!"), []);
 
-             : null;
+            foreach (var certificate in path)
+            {
+
+                if (certificate.NotAfter  < Timestamp)
+                    return ((SkippedSignerReason.Expired,     $"{Name(certificate)} expired at {certificate.NotAfter:u}!"), []);
+
+                if (certificate.NotBefore > Timestamp)
+                    return ((SkippedSignerReason.NotYetValid, $"{Name(certificate)} is not valid before {certificate.NotBefore:u}!"), []);
+
+            }
+
+            if (RevocationCheck is null)
+                return (null, []);
+
+            var statuses = await Task.WhenAll(
+                                     path.Zip(
+                                         path.Skip(1),
+                                         (certificate, issuer) => RevocationCheck.AskWithin(certificate, issuer, MaximumRevocationCheckTime, CancellationToken)
+                                     )
+                                 );
+
+            for (var i = 0; i < statuses.Length; i++)
+                if (statuses[i].IsRevoked)
+                    return ((SkippedSignerReason.Revoked,     $"{Name(path[i])} has been revoked!"), []);
+
+            return (null,
+                    [.. path.Zip(statuses).
+                             Where (asked => !asked.Second.IsGood).
+                             Select(asked => (asked.First, $"The revocation status of '{asked.First.CommonName}' could not be established: {asked.Second.Reason}"))]);
+
+        }
 
         #endregion
 
@@ -869,7 +929,8 @@ namespace cloud.charging.open.protocols.opcp
         /// the codec to say why they do not fit.
         ///
         /// Certificates nobody would accept are never signed with, whether the operator asked for
-        /// their root or not, and each of them is reported by <see cref="OnSignerSkipped"/>.
+        /// their root or not, and each of them is reported by <see cref="OnSignerSkipped"/>. When nobody
+        /// can tell whether one has been revoked, it is used, and <see cref="OnSignerUnchecked"/> says so.
         ///
         /// Naming a root this service has no certificate for is the operator's mistake and gets a
         /// 400; having none that is any good is this service's, and gets a 500. Signing under some
@@ -902,27 +963,48 @@ namespace cloud.charging.open.protocols.opcp
                                                                                IsSameGenerationAs(Generation) == true).
                                       ToArray();
 
-            foreach (var signer in fitting.Length > 0 ? fitting : candidates)
+            var     checks      = (fitting.Length > 0 ? fitting : candidates).
+                                      Select    (signer => (Signer: signer, Check: Check(signer, now, Request.CancellationToken)));
+
+            // All at once when all of them are needed, and otherwise one after the other.
+            foreach (var (signer, check) in OnlyOne ? checks : checks.ToArray())
             {
 
-                if (ProblemWith(signer.Certificate, now) is var (reason, description))
+                var (problem, notChecked) = await check;
+
+                if (problem is var (reason, description))
                 {
 
                     why ??= description;
 
-                    await ReportSkippedSigner(
+                    await Report(
+                              OnSignerSkipped,
                               new SkippedSigner(
                                   signer.Certificate,
                                   signer.Root.Certificate,
                                   EMAId,
                                   reason,
                                   description
-                              )
+                              ),
+                              nameof(OnSignerSkipped)
                           );
 
                     continue;
 
                 }
+
+                foreach (var (certificate, notKnown) in notChecked)
+                    await Report(
+                              OnSignerUnchecked,
+                              new UncheckedSigner(
+                                  signer.Certificate,
+                                  signer.Root.Certificate,
+                                  EMAId,
+                                  certificate,
+                                  notKnown
+                              ),
+                              nameof(OnSignerUnchecked)
+                          );
 
                 signers.Add(signer);
 
@@ -949,25 +1031,27 @@ namespace cloud.charging.open.protocols.opcp
 
         #endregion
 
-        #region (private) ReportSkippedSigner(Skipped)
+        #region (private) Report(Event, News, Name)
 
         /// <summary>
-        /// Report a signing certificate that was skipped. An alarm that fails is logged and nothing
-        /// more: the vehicles of the other roots still get their contract.
+        /// Report something about a signing certificate. An alarm that fails is logged and nothing
+        /// more: the vehicles still get their contract.
         /// </summary>
-        private async Task ReportSkippedSigner(SkippedSigner Skipped)
+        private static async Task Report<T>(Func<T, Task>?  Event,
+                                            T               News,
+                                            String          Name)
         {
 
-            if (OnSignerSkipped is null)
+            if (Event is null)
                 return;
 
             try
             {
-                await OnSignerSkipped.Invoke(Skipped);
+                await Event.Invoke(News);
             }
             catch (Exception e)
             {
-                DebugX.LogException(e, $"{nameof(CPS_HTTPAPI)}.{nameof(OnSignerSkipped)}");
+                DebugX.LogException(e, $"{nameof(CPS_HTTPAPI)}.{Name}");
             }
 
         }

@@ -1003,7 +1003,169 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
 
         #endregion
 
-        #region (private) Ask(MobilityOperator, Generate, Root), NotYetValid(PKI)
+        #region A_service_never_signs_under_an_authority_that_has_expired(Level, Generate)
+
+        /// <summary>
+        /// The certificate it signs with is good, but a vehicle looks at everything above it, too.
+        /// </summary>
+        [Test]
+        public async Task A_service_never_signs_under_an_authority_that_has_expired([Values(1, 2, 3)] Int32    Level,
+                                                                                    [Values]          Boolean  Generate)
+        {
+
+            var elsewhere  = new PnCTestPKI(Name: "Elsewhere").IssueCPSSigningCertificate();
+            var useless    = WithExpiredAuthority(elsewhere, Level);
+            var authority  = elsewhere.Chain.ElementAt(Level).CommonName;
+            var skipped    = new List<SkippedSigner>();
+
+            Func<SkippedSigner, Task> remember = signer => {
+                skipped.Add(signer);
+                return Task.CompletedTask;
+            };
+
+            await WithSigners([ useless ], async (service, mobilityOperator) => {
+
+                service.OnSignerSkipped += remember;
+
+                var (status, error) = await Ask(mobilityOperator, Generate, null);
+
+                Assert.Multiple(() => {
+                    Assert.That(status,  Is.EqualTo(HTTPStatusCode.InternalServerError));
+                    Assert.That(error,   Does.Contain($"'{authority}'").And.Contain("expired at"));
+                });
+
+            });
+
+            Assert.That(await ccpAPI.Store.Get(emaId),  Is.Empty);
+
+            // With another one the operator gets its contract, under the root of that one.
+            await WithSigners([ useless, cpsSigner ], async (service, mobilityOperator) => {
+
+                service.OnSignerSkipped += remember;
+
+                var (status, error) = await Ask(mobilityOperator, Generate, null);
+
+                Assert.That(status,  Is.EqualTo(HTTPStatusCode.Created), error);
+
+            });
+
+            Assert.Multiple(async () => {
+
+                Assert.That((await ccpAPI.Store.Get(emaId)).Single().Signatures.Select(signature => signature.CpsV2GRootCertificateFingerprint),
+                            Is.EqualTo(new[] { pki.V2GRoot.Certificate.SHA256Fingerprint }));
+
+                Assert.That(skipped.Select(signer => (signer.Certificate, signer.Reason)),
+                            Is.EqualTo(Enumerable.Repeat((useless.Certificate, SkippedSignerReason.Expired), 2)));
+
+            });
+
+        }
+
+        #endregion
+
+        #region A_service_never_signs_with_or_under_a_certificate_that_was_revoked(Level, Generate)
+
+        /// <summary>
+        /// Its own certificate or that of an authority above it: the responder of whoever issued it
+        /// says so.
+        /// </summary>
+        [Test]
+        public async Task A_service_never_signs_with_or_under_a_certificate_that_was_revoked([Values(0, 1, 2)] Int32    Level,
+                                                                                             [Values]          Boolean  Generate)
+        {
+
+            var certificate  = cpsSigner.Chain.ElementAt(Level);
+            var reasons      = new List<SkippedSignerReason>();
+            var notChecked   = 0;
+
+            async Task Expect(HTTPStatusCode ExpectedStatus, String? ExpectedError)
+                => await WithSigners([ cpsSigner ], async (service, mobilityOperator) => {
+
+                       service.OnSignerSkipped   += signer => { reasons.Add(signer.Reason); return Task.CompletedTask; };
+                       service.OnSignerUnchecked += _      => { notChecked++;               return Task.CompletedTask; };
+
+                       var (status, error) = await Ask(mobilityOperator, Generate, null);
+
+                       Assert.That(status,  Is.EqualTo(ExpectedStatus), error);
+
+                       if (ExpectedError is not null)
+                           Assert.That(error,  Does.Contain(ExpectedError));
+
+                   }, CheckRevocation);
+
+            cpsResponders[Level].Revoke(certificate);
+
+            try
+            {
+
+                await Expect(HTTPStatusCode.InternalServerError, "has been revoked");
+
+                Assert.That(await ccpAPI.Store.Get(emaId),  Is.Empty);
+                Assert.That(reasons,                        Is.EqualTo(new[] { SkippedSignerReason.Revoked }));
+
+            }
+            finally
+            {
+                cpsResponders[Level].Unrevoke(certificate);
+            }
+
+            await Expect(HTTPStatusCode.Created, null);
+
+            Assert.That(reasons,     Has.Count.EqualTo(1));
+            Assert.That(notChecked,  Is.Zero);
+
+        }
+
+        #endregion
+
+        #region A_responder_that_is_down_does_not_stop_the_service(What)
+
+        /// <summary>
+        /// Otherwise nobody would get a contract until it is back. But somebody has to know, as the
+        /// check may never have worked.
+        /// </summary>
+        [TestCase("says that it does not know")]
+        [TestCase("fails")]
+        [TestCase("never answers")]
+        public async Task A_responder_that_is_down_does_not_stop_the_service(String What)
+        {
+
+            var notChecked = new List<UncheckedSigner>();
+
+            // Only the one that is asked about the authority below the root.
+            Task<OCSPResult> Check(PnCCertificate Certificate, PnCCertificate Issuer, CancellationToken CancellationToken)
+
+                => Certificate != pki.CPSSubCA1.Certificate
+                       ? Task.FromResult(OCSPResult.Good())
+                       : What switch {
+                             "fails"          => throw new InvalidOperationException("The responder is on fire."),
+                             "never answers"  => new TaskCompletionSource<OCSPResult>().Task,
+                             _                => Task.FromResult(OCSPResult.Unknown("Never heard of it."))
+                         };
+
+            await WithSigners([ cpsSigner ], async (service, mobilityOperator) => {
+
+                service.OnSignerUnchecked += signer => {
+                    notChecked.Add(signer);
+                    return Task.CompletedTask;
+                };
+
+                var (status, error) = await Ask(mobilityOperator, true, null);
+
+                Assert.That(status,  Is.EqualTo(HTTPStatusCode.Created), error);
+
+            }, Check);
+
+            Assert.That(await ccpAPI.Store.Get(emaId),  Is.Not.Empty);
+
+            Assert.That(notChecked.Select(signer => (signer.Certificate, signer.Unchecked, signer.EMAId)),
+                        Is.EqualTo(new[] { (cpsSigner.Certificate, pki.CPSSubCA1.Certificate, emaId) }));
+
+        }
+
+        #endregion
+
+        #region (private) Ask(MobilityOperator, Generate, Root), NotYetValid(PKI), WithExpiredAuthority(Signer, Level)
 
         /// <summary>
         /// Have a contract generated, or one of the operator's own signed.
@@ -1039,25 +1201,53 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
         private static IssuedCertificate NotYetValid(PnCTestPKI PKI)
         {
 
-            var today      = PKI.IssueCPSSigningCertificate();
-            var template   = new Org.BouncyCastle.X509.X509Certificate(today.Certificate.DER);
+            var today = PKI.IssueCPSSigningCertificate();
+
+            return new IssuedCertificate(
+                       Again(today, DateTime.UtcNow.AddDays(1), DateTime.UtcNow.AddDays(30)),
+                       today.KeyPair,
+                       today.Issuer
+                   );
+
+        }
+
+        /// <summary>
+        /// The same signing certificate, but the authority that many levels above it expired yesterday.
+        /// A PKI here has no way to do that either: what it issues never outlives its issuer.
+        /// </summary>
+        private static IssuedCertificate WithExpiredAuthority(IssuedCertificate  Signer,
+                                                              Int32              Level)
+
+            => Level == 0
+                   ? new IssuedCertificate(Again(Signer, DateTime.UtcNow.AddDays(-30), DateTime.UtcNow.AddDays(-1)),
+                                           Signer.KeyPair,
+                                           Signer.Issuer)
+                   : new IssuedCertificate(Signer.Certificate,
+                                           Signer.KeyPair,
+                                           WithExpiredAuthority(Signer.Issuer!, Level - 1));
+
+        /// <summary>
+        /// Issue a certificate for the same name and key again, with another validity.
+        /// </summary>
+        private static PnCCertificate Again(IssuedCertificate  Issued,
+                                            DateTime           NotBefore,
+                                            DateTime           NotAfter)
+        {
+
+            var template   = new Org.BouncyCastle.X509.X509Certificate(Issued.Certificate.DER);
             var generator  = new Org.BouncyCastle.X509.X509V3CertificateGenerator();
 
             generator.SetSerialNumber(template.SerialNumber.Add(Org.BouncyCastle.Math.BigInteger.One));
             generator.SetIssuerDN    (template.IssuerDN);
             generator.SetSubjectDN   (template.SubjectDN);
-            generator.SetPublicKey   (today.PublicKey);
-            generator.SetNotBefore   (DateTime.UtcNow.AddDays(1));
-            generator.SetNotAfter    (DateTime.UtcNow.AddDays(30));
+            generator.SetPublicKey   (Issued.PublicKey);
+            generator.SetNotBefore   (NotBefore);
+            generator.SetNotAfter    (NotAfter);
 
-            return new IssuedCertificate(
-                       PnCCertificate.From(
-                           generator.Generate(
-                               new Org.BouncyCastle.Crypto.Operators.Asn1SignatureFactory("SHA256withECDSA", today.Issuer!.PrivateKey)
-                           )
-                       ),
-                       today.KeyPair,
-                       today.Issuer
+            return PnCCertificate.From(
+                       generator.Generate(
+                           new Org.BouncyCastle.Crypto.Operators.Asn1SignatureFactory("SHA256withECDSA", (Issued.Issuer ?? Issued).PrivateKey)
+                       )
                    );
 
         }
@@ -1136,7 +1326,8 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
         /// contract certificate or have one issued.
         /// </summary>
         private async Task WithSigners(IssuedCertificate[]                       Signers,
-                                       Func<CPS_HTTPAPI, CPS_HTTPClient, Task>   Do)
+                                       Func<CPS_HTTPAPI, CPS_HTTPClient, Task>   Do,
+                                       RevocationCheckDelegate?                  RevocationCheck   = null)
         {
 
             var server = await HTTPServer.StartNew();
@@ -1149,6 +1340,7 @@ namespace cloud.charging.open.protocols.opcp.Tests.HTTP
                                               ContractCertificatePool:    ccpAPI.Store,
                                               Vehicles:                   pcpAPI.Store,
                                               ContractCertificateIssuer:  CPS_HTTPAPI.IssuedBy(pki.V2GMOSubCA2),
+                                              RevocationCheck:            RevocationCheck,
                                               AccessTokenValidator:       tokenIssuer);
 
                 await Do(service,

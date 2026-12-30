@@ -39,6 +39,43 @@ namespace cloud.charging.open.protocols.opcp
 
 
     /// <summary>
+    /// Extension methods for revocation checks.
+    /// </summary>
+    public static class RevocationCheckExtensions
+    {
+
+        /// <summary>
+        /// Ask whether a certificate has been revoked, but wait for the answer no longer than given.
+        /// Whatever goes wrong, the answer is that nobody knows.
+        /// </summary>
+        /// <param name="RevocationCheck">A revocation check.</param>
+        /// <param name="Certificate">The certificate to ask about.</param>
+        /// <param name="Issuer">The authority that issued it.</param>
+        /// <param name="Timeout">How long to wait.</param>
+        /// <param name="CancellationToken">A token to cancel the request.</param>
+        public static async Task<OCSPResult> AskWithin(this RevocationCheckDelegate  RevocationCheck,
+                                                       PnCCertificate                Certificate,
+                                                       PnCCertificate                Issuer,
+                                                       TimeSpan                      Timeout,
+                                                       CancellationToken             CancellationToken)
+        {
+
+            try
+            {
+                return await RevocationCheck(Certificate, Issuer, CancellationToken).
+                                 WaitAsync(Timeout, CancellationToken);
+            }
+            catch (Exception e) when (!CancellationToken.IsCancellationRequested)
+            {
+                return OCSPResult.Unknown(e.Message);
+            }
+
+        }
+
+    }
+
+
+    /// <summary>
     /// A Provisioning Certificate Pool: the certificate a vehicle was born with, published by its
     /// manufacturer and read by whichever mobility operator is about to write it a contract.
     ///
