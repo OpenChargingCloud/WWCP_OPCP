@@ -87,7 +87,7 @@ namespace cloud.charging.open.protocols.opcp
             => (UInt64) (InternalId?.Length ?? 0);
 
         /// <summary>
-        /// All registered signature algorithms.
+        /// All signature algorithms this library knows.
         /// </summary>
         public static    IEnumerable<SignatureAlgorithm>  All
             => lookup.Values;
@@ -172,8 +172,10 @@ namespace cloud.charging.open.protocols.opcp
             if (Text.IsNotNullOrEmpty())
             {
 
+                // A word this library does not know is read, but never remembered: it may come from
+                // anybody, and the vocabulary is shared by all requests.
                 if (!lookup.TryGetValue(Text, out SignatureAlgorithm))
-                    SignatureAlgorithm = Register(Text);
+                    SignatureAlgorithm = new SignatureAlgorithm(Text);
 
                 return true;
 

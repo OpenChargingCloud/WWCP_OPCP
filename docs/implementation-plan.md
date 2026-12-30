@@ -106,6 +106,8 @@ WWCP_OPCP/
 * Ids as `readonly struct X : IId<X>` (template: `Location_Id` in WWCP_OCPI / `APIKey_Id` in Hermod).
 * Closed string vocabularies as **PredefinedStrings** structs (template: OCPP v2.1 `CertificateStatus`),
   not C# enums — the spec's casing is inconsistent, so parsing is case-insensitive where the spec diverges.
+  Unlike in the template, an unknown word is read but never registered: it comes from requests, and would
+  otherwise stay in memory for good, in a dictionary that is not thread-safe.
 * Complex types: class with `[Mandatory]`/`[Optional]` properties, `Parse`/`TryParse(JObject, out T,
   out String? ErrorResponse, CustomJObjectParserDelegate<T>?)`, `ToJSON(CustomJObjectSerializerDelegate<T>?…)`
   over `JSONObject.Create(...)`, `#region Documentation` containing the relevant OpenAPI schema fragment,

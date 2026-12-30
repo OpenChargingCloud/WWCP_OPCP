@@ -58,7 +58,7 @@ namespace cloud.charging.open.protocols.opcp
     /// <remarks>
     /// The actual claim values are chosen by whoever operates the ecosystem, not by the
     /// specification: the example token in accessToken.v1.json carries a manufacturer's own name
-    /// alongside the roles below. Unknown roles therefore register themselves rather than failing
+    /// alongside the roles below. Unknown roles are therefore read as they are rather than failing
     /// to parse - a token is refused for the rights it lacks, never for a role nobody recognized.
     /// </remarks>
     public readonly struct OPCPRole : IId,
@@ -100,7 +100,7 @@ namespace cloud.charging.open.protocols.opcp
             => Equals(MO) || Equals(MO_ExternalPKI) || Equals(MO_V2GPKI);
 
         /// <summary>
-        /// All registered roles.
+        /// All roles this library knows.
         /// </summary>
         public static    IEnumerable<OPCPRole>  All
             => lookup.Values;
@@ -185,8 +185,10 @@ namespace cloud.charging.open.protocols.opcp
             if (Text.IsNotNullOrEmpty())
             {
 
+                // A word this library does not know is read, but never remembered: it may come from
+                // anybody, and the vocabulary is shared by all requests.
                 if (!lookup.TryGetValue(Text, out OPCPRole))
-                    OPCPRole = Register(Text);
+                    OPCPRole = new OPCPRole(Text);
 
                 return true;
 

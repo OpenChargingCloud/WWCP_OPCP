@@ -163,6 +163,61 @@ namespace cloud.charging.open.protocols.opcp.Tests.DataStructures
 
         #endregion
 
+        #region Unknown_words_are_read_but_never_remembered(Vocabulary)
+
+        private static IEnumerable<TestCaseData> Vocabularies()
+        {
+
+            static TestCaseData Vocabulary<T>(Func<String, T> Parse, Func<IEnumerable<T>> All)
+
+                => new TestCaseData(
+                       (Func<String, String?>)      (text => Parse(text)?.ToString()),
+                       (Func<IEnumerable<String?>>) (()   => All().Select(word => word?.ToString()))
+                   ).SetArgDisplayNames(typeof(T).Name);
+
+            yield return Vocabulary(CA_Type.            Parse,  () => CA_Type.            All);
+            yield return Vocabulary(OPCPRole.           Parse,  () => OPCPRole.           All);
+            yield return Vocabulary(RootCertificateType.Parse,  () => RootCertificateType.All);
+            yield return Vocabulary(SignatureAlgorithm. Parse,  () => SignatureAlgorithm. All);
+            yield return Vocabulary(WebhookEventType.   Parse,  () => WebhookEventType.   All);
+            yield return Vocabulary(XSD_MsgDefNamespace.Parse,  () => XSD_MsgDefNamespace.All);
+
+        }
+
+        /// <summary>
+        /// Whatever a request says ends up in these parsers. Remembering it would let anybody with
+        /// a valid token fill the memory of a server, and change a dictionary all requests read
+        /// from while they do.
+        /// </summary>
+        [TestCaseSource(nameof(Vocabularies))]
+        public void Unknown_words_are_read_but_never_remembered(Func<String, String?>       Parse,
+                                                                Func<IEnumerable<String?>>  All)
+        {
+
+            var known    = All().ToArray();
+            var unknown  = Enumerable.Range(0, 1000).Select(i => $"never-heard-of-{i}").ToArray();
+            var parsed   = new String?[unknown.Length];
+
+            Parallel.For(0, unknown.Length, i => parsed[i] = Parse(unknown[i]));
+
+            Assert.Multiple(() => {
+
+                Assert.That(parsed,  Is.EqualTo(unknown),  "An unknown word has to survive as it was given.");
+                Assert.That(All(),   Is.EqualTo(known),    "The vocabulary has to stay what this library defines.");
+
+                // The spelling of whoever came first must not become that of everybody else.
+                Assert.That(Parse("Never-Heard-Of-0"),               Is.EqualTo("Never-Heard-Of-0"));
+
+                // A known word is still read into its own spelling.
+                Assert.That(known,                                   Is.Not.Empty);
+                Assert.That(Parse(known[0]!.ToUpperInvariant()),     Is.EqualTo(known[0]));
+
+            });
+
+        }
+
+        #endregion
+
         #region Empty_text_is_not_a_vocabulary_word()
 
         [Test]

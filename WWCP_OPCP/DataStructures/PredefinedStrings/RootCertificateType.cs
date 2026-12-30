@@ -88,7 +88,7 @@ namespace cloud.charging.open.protocols.opcp
             => (UInt64) (InternalId?.Length ?? 0);
 
         /// <summary>
-        /// All registered root certificate types.
+        /// All root certificate types this library knows.
         /// </summary>
         public static    IEnumerable<RootCertificateType>  All
             => lookup.Values;
@@ -173,11 +173,12 @@ namespace cloud.charging.open.protocols.opcp
             if (Text.IsNotNullOrEmpty())
             {
 
-                // A type this library does not know registers itself: the pool is free to
+                // A type this library does not know is read as it is: the pool is free to
                 // grow a new trust domain, and refusing to read the rest of its answer over
-                // one unfamiliar word would be the wrong trade.
+                // one unfamiliar word would be the wrong trade. It is never remembered, though:
+                // it may come from anybody, and the vocabulary is shared by all requests.
                 if (!lookup.TryGetValue(Text, out RootCertificateType))
-                    RootCertificateType = Register(Text);
+                    RootCertificateType = new RootCertificateType(Text);
 
                 return true;
 

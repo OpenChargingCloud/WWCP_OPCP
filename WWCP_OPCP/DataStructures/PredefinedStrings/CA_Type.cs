@@ -102,7 +102,7 @@ namespace cloud.charging.open.protocols.opcp
             => Equals(OEM) || Equals(VEH);
 
         /// <summary>
-        /// All registered certification authority types.
+        /// All certification authority types this library knows.
         /// </summary>
         public static    IEnumerable<CA_Type>  All
             => lookup.Values;
@@ -180,7 +180,7 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="Text">A text representation of a certification authority type.</param>
         /// <param name="CAType">The parsed certification authority type.</param>
         /// <remarks>
-        /// A type this library does not know registers itself, as everywhere else here. It buys
+        /// A type this library does not know is read as it is, as everywhere else here. It buys
         /// nothing dangerous: an authority nobody has registered is one the enrollment service
         /// cannot find, and it says so.
         /// </remarks>
@@ -192,8 +192,10 @@ namespace cloud.charging.open.protocols.opcp
             if (Text.IsNotNullOrEmpty())
             {
 
+                // A word this library does not know is read, but never remembered: it may come from
+                // anybody, and the vocabulary is shared by all requests.
                 if (!lookup.TryGetValue(Text, out CAType))
-                    CAType = Register(Text);
+                    CAType = new CA_Type(Text);
 
                 return true;
 

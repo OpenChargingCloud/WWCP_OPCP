@@ -111,7 +111,7 @@ namespace cloud.charging.open.protocols.opcp
             => Equals(Other) || (IsISO15118_20 && Other.IsISO15118_20);
 
         /// <summary>
-        /// All registered message definition namespaces.
+        /// All message definition namespaces this library knows.
         /// </summary>
         public static    IEnumerable<XSD_MsgDefNamespace>  All
             => lookup.Values;
@@ -196,8 +196,10 @@ namespace cloud.charging.open.protocols.opcp
             if (Text.IsNotNullOrEmpty())
             {
 
+                // A word this library does not know is read, but never remembered: it may come from
+                // anybody, and the vocabulary is shared by all requests.
                 if (!lookup.TryGetValue(Text, out XSDMsgDefNamespace))
-                    XSDMsgDefNamespace = Register(Text);
+                    XSDMsgDefNamespace = new XSD_MsgDefNamespace(Text);
 
                 return true;
 

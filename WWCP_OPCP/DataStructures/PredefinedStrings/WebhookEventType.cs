@@ -103,7 +103,7 @@ namespace cloud.charging.open.protocols.opcp
             => InternalId?.StartsWith("root.", StringComparison.OrdinalIgnoreCase) == true;
 
         /// <summary>
-        /// All registered event types.
+        /// All event types this library knows.
         /// </summary>
         public static    IEnumerable<WebhookEventType>  All
             => lookup.Values;
@@ -181,7 +181,7 @@ namespace cloud.charging.open.protocols.opcp
         /// <param name="Text">A text representation of an event type.</param>
         /// <param name="WebhookEventType">The parsed event type.</param>
         /// <remarks>
-        /// An event this library does not know registers itself. The ecosystem is expected to grow
+        /// An event this library does not know is read as it is. The ecosystem is expected to grow
         /// new events, and a partner subscribing to one that arrived after this library was
         /// written should get it rather than an error.
         /// </remarks>
@@ -193,8 +193,10 @@ namespace cloud.charging.open.protocols.opcp
             if (Text.IsNotNullOrEmpty())
             {
 
+                // A word this library does not know is read, but never remembered: it may come from
+                // anybody, and the vocabulary is shared by all requests.
                 if (!lookup.TryGetValue(Text, out WebhookEventType))
-                    WebhookEventType = Register(Text);
+                    WebhookEventType = new WebhookEventType(Text);
 
                 return true;
 
